@@ -42,3 +42,4 @@ ARCHIVAL_PAPER = ArchivalPalette(
 
 def get_palette(use_paper: bool) -> ArchivalPalette:
     return ARCHIVAL_PAPER if use_paper else MIDNIGHT_STUDIO
+

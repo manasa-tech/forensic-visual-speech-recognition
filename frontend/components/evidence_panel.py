@@ -38,8 +38,14 @@ def build_evidence_panel(
                 file_path_text,
                 ft.Row(
                     [
-                        ft.OutlinedButton("Upload Video Clip", on_click=on_pick_video),
-                        ft.ElevatedButton("Run VSR Inference", on_click=on_run_inference),
+                        ft.OutlinedButton(
+                            content=ft.Text("Upload Video Clip"),
+                            on_click=on_pick_video,
+                        ),
+                        ft.Button(
+                            content=ft.Text("Run VSR Inference"),
+                            on_click=on_run_inference,
+                        ),
                     ],
                     spacing=10,
                     wrap=True,
@@ -61,7 +67,7 @@ def build_evidence_panel(
         ),
         padding=18,
         bgcolor=palette.surface,
-        border=ft.border.all(1, palette.border),
+        border=ft.Border.all(1, palette.border),
         border_radius=6,
         expand=1,
     )

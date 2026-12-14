@@ -44,6 +44,7 @@ def build_header_bar(
         ),
         padding=14,
         bgcolor=palette.surface,
-        border=ft.border.all(1, palette.border),
+        border=ft.Border.all(1, palette.border),
         border_radius=6,
     )
+

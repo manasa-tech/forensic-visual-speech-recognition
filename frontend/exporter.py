@@ -24,3 +24,4 @@ def save_forensic_report(payload: Dict[str, Any], output_dir: str = "outputs/rep
     }
     file_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return file_path
+

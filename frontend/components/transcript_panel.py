@@ -34,7 +34,7 @@ def build_transcript_panel(
                     content=ft.Column([transcript_text, ref_text], spacing=6),
                     padding=16,
                     bgcolor=palette.inset,
-                    border=ft.border.all(1, palette.border),
+                    border=ft.Border.all(1, palette.border),
                     border_radius=6,
                 ),
                 ft.Row(
@@ -60,7 +60,8 @@ def build_transcript_panel(
         ),
         padding=18,
         bgcolor=palette.surface,
-        border=ft.border.all(1, palette.border),
+        border=ft.Border.all(1, palette.border),
         border_radius=6,
         expand=1,
     )
+

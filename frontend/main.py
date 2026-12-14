@@ -106,7 +106,7 @@ def main(page: ft.Page):
             ft.Container(
                 content=ft.Column(
                     [
-                        ft.Image(src=img_path, width=100, height=50, fit=ft.ImageFit.FILL),
+                        ft.Image(src=img_path, width=100, height=50, fit=ft.BoxFit.FILL),
                         ft.Text(f"F{idx + 1:02d}", size=10, font_family="monospace", color=p.muted),
                     ],
                     spacing=2,
@@ -114,7 +114,7 @@ def main(page: ft.Page):
                 ),
                 padding=4,
                 bgcolor=p.inset,
-                border=ft.border.all(1, p.border),
+                border=ft.Border.all(1, p.border),
                 border_radius=4,
             )
             for idx, img_path in enumerate(frame_paths)
@@ -282,4 +282,7 @@ def main(page: ft.Page):
 
 
 if __name__ == "__main__":
-    ft.app(target=main)
+    ft.run(main)
+
+
+
