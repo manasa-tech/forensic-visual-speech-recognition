@@ -77,6 +77,13 @@ class ForensicVSRModel(nn.Module):
         self.classifier = nn.Linear(lstm_hidden * 2, num_classes)
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        while x.ndim > 5 and x.shape[0] == 1:
+            x = x.squeeze(0)
+        if x.ndim == 4:
+            x = x.unsqueeze(1)
+        if x.ndim != 5:
+            raise ValueError(f"Expected 5D tensor (B, 1, T, 50, 100), got shape {tuple(x.shape)}")
+
         b, _, t, _, _ = x.shape
         feats = self.cnn3d(x)
         feats = feats.permute(0, 2, 1, 3, 4).contiguous()

@@ -1,16 +1,23 @@
-﻿from typing import Callable
-import flet as ft
+﻿from __future__ import annotations
 
-from theme import ArchivalPalette
+from typing import Callable
+import flet as ft
+from theme import ThemePalette
 
 
 def build_header_bar(
-    palette: ArchivalPalette,
+    palette: ThemePalette,
     case_input: ft.TextField,
     sha_text: ft.Text,
     on_toggle_theme: Callable,
 ) -> ft.Container:
+    toggle_label = "Midnight Studio" if palette.name == "Archival Paper" else "Archival Paper"
+
     return ft.Container(
+        padding=ft.Padding.symmetric(horizontal=18, vertical=12),
+        bgcolor=palette.surface,
+        border=ft.Border.all(1, palette.border),
+        border_radius=8,
         content=ft.Row(
             [
                 ft.Row(
@@ -19,32 +26,23 @@ def build_header_bar(
                             "FORENSIC VSR",
                             size=15,
                             weight=ft.FontWeight.BOLD,
+                            font_family="monospace",
                             color=palette.accent,
                         ),
-                        ft.Text("/", color=palette.muted),
+                        ft.Text("/", size=15, color=palette.muted),
                         case_input,
-                    ],
-                    spacing=10,
-                    wrap=True,
-                ),
-                ft.Row(
-                    [
                         sha_text,
-                        ft.OutlinedButton(
-                            "Archival Paper" if palette.name == "Midnight Studio" else "Midnight Studio",
-                            on_click=on_toggle_theme,
-                        ),
                     ],
-                    spacing=12,
+                    spacing=14,
                     wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                ft.OutlinedButton(
+                    toggle_label,
+                    on_click=on_toggle_theme,
                 ),
             ],
             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
             wrap=True,
         ),
-        padding=14,
-        bgcolor=palette.surface,
-        border=ft.Border.all(1, palette.border),
-        border_radius=6,
     )
-

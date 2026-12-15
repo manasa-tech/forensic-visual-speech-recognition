@@ -85,25 +85,36 @@ class GridForensicDataset(Dataset):
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, int, int, str]:
         sample = self.samples[idx]
         tensor_1tchw, _ = extract_video_mouth_tensor(sample.video_path, target_fps=self.target_fps)
-        x = torch.from_numpy(tensor_1tchw).squeeze(0).unsqueeze(0)  # (1, T, 50, 100)
+        x = torch.from_numpy(tensor_1tchw).float()
+        while x.ndim > 4 and x.shape[0] == 1:
+            x = x.squeeze(0)
+        if x.ndim == 3:
+            x = x.unsqueeze(0)  # (1, T, 50, 100)
         target = encode_text_ctc(sample.transcript)
-        input_len = x.shape[2]
+        input_len = x.shape[1]
         target_len = target.numel()
         return x, target, input_len, target_len, sample.transcript
 
 
 def ctc_collate_fn(batch):
     xs, targets, in_lens, tgt_lens, transcripts = zip(*batch)
-    max_t = max(x.shape[2] for x in xs)
-
-    padded_xs = []
+    norm_xs = []
     for x in xs:
-        pad_t = max_t - x.shape[2]
-        if pad_t > 0:
-            x = torch.cat([x, torch.zeros((1, pad_t, 50, 100), dtype=x.dtype)], dim=2)
-        padded_xs.append(x)
+        while x.ndim > 4 and x.shape[0] == 1:
+            x = x.squeeze(0)
+        if x.ndim == 3:
+            x = x.unsqueeze(0)  # (1, T, 50, 100)
+        norm_xs.append(x)
 
-    batch_x = torch.stack(padded_xs, dim=0)
+    max_t = max(x.shape[1] for x in norm_xs)
+    padded_xs = [
+        torch.cat([x, torch.zeros((1, max_t - x.shape[1], 50, 100), dtype=x.dtype)], dim=1)
+        if x.shape[1] < max_t
+        else x
+        for x in norm_xs
+    ]
+
+    batch_x = torch.stack(padded_xs, dim=0)  # (B, 1, max_T, 50, 100)
     flat_targets = torch.cat(targets, dim=0)
     return (
         batch_x,

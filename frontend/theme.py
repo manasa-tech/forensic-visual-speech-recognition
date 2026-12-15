@@ -1,9 +1,11 @@
-﻿from dataclasses import dataclass
+﻿from __future__ import annotations
+
+from dataclasses import dataclass
 import flet as ft
 
 
 @dataclass(frozen=True)
-class ArchivalPalette:
+class ThemePalette:
     name: str
     theme_mode: ft.ThemeMode
     canvas: str
@@ -13,33 +15,35 @@ class ArchivalPalette:
     ink: str
     muted: str
     accent: str
+    accent_contrast: str
 
 
-MIDNIGHT_STUDIO = ArchivalPalette(
+MIDNIGHT_STUDIO = ThemePalette(
     name="Midnight Studio",
     theme_mode=ft.ThemeMode.DARK,
-    canvas="#111110",
-    surface="#181816",
-    inset="#121210",
-    border="#2C2B27",
-    ink="#F2EFE9",
-    muted="#8E897F",
-    accent="#C79E5E",
+    canvas="#0D0E12",
+    surface="#15171E",
+    inset="#101218",
+    border="#262936",
+    ink="#F3F4F6",
+    muted="#9CA3AF",
+    accent="#D9A84E",
+    accent_contrast="#0D0E12",
 )
 
-ARCHIVAL_PAPER = ArchivalPalette(
+ARCHIVAL_PAPER = ThemePalette(
     name="Archival Paper",
     theme_mode=ft.ThemeMode.LIGHT,
-    canvas="#F7F5F0",
-    surface="#FCFBF8",
+    canvas="#F6F3EC",
+    surface="#FFFFFF",
     inset="#EFECE4",
-    border="#D8D2C5",
-    ink="#181816",
-    muted="#6E695F",
-    accent="#9A6F2C",
+    border="#D6D0C4",
+    ink="#18181B",
+    muted="#52525B",
+    accent="#8C5A1E",
+    accent_contrast="#FFFFFF",
 )
 
 
-def get_palette(use_paper: bool) -> ArchivalPalette:
+def get_palette(use_paper: bool) -> ThemePalette:
     return ARCHIVAL_PAPER if use_paper else MIDNIGHT_STUDIO
-

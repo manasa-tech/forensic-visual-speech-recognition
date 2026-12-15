@@ -1,11 +1,12 @@
-﻿from typing import Callable
-import flet as ft
+﻿from __future__ import annotations
 
-from theme import ArchivalPalette
+from typing import Callable
+import flet as ft
+from theme import ThemePalette
 
 
 def build_transcript_panel(
-    palette: ArchivalPalette,
+    palette: ThemePalette,
     transcript_text: ft.Text,
     ref_text: ft.Text,
     cer_val: ft.Text,
@@ -16,52 +17,77 @@ def build_transcript_panel(
     on_export_click: Callable,
 ) -> ft.Container:
     return ft.Container(
+        padding=20,
+        bgcolor=palette.surface,
+        border=ft.Border.all(1, palette.border),
+        border_radius=8,
         content=ft.Column(
             [
                 ft.Text(
                     "02 · 3D CNN + 2× BiLSTM + CTC OUTPUT",
                     size=11,
                     weight=ft.FontWeight.BOLD,
+                    font_family="monospace",
                     color=palette.accent,
                 ),
                 ft.Text(
                     "Decoded Lip-Read Transcript",
                     size=18,
+                    weight=ft.FontWeight.W_600,
                     font_family="Georgia",
                     color=palette.ink,
                 ),
                 ft.Container(
-                    content=ft.Column([transcript_text, ref_text], spacing=6),
-                    padding=16,
+                    padding=18,
                     bgcolor=palette.inset,
                     border=ft.Border.all(1, palette.border),
                     border_radius=6,
+                    content=ft.Column(
+                        [
+                            transcript_text,
+                            ref_text,
+                        ],
+                        spacing=8,
+                    ),
                 ),
                 ft.Row(
                     [
-                        ft.Column([ft.Text("CER", size=11, color=palette.muted), cer_val]),
-                        ft.Column([ft.Text("WER", size=11, color=palette.muted), wer_val]),
-                        ft.Column([ft.Text("CONFIDENCE", size=11, color=palette.muted), conf_val]),
+                        ft.Column(
+                            [
+                                ft.Text("CER", size=11, font_family="monospace", color=palette.muted),
+                                cer_val,
+                            ],
+                            spacing=2,
+                        ),
+                        ft.Column(
+                            [
+                                ft.Text("WER", size=11, font_family="monospace", color=palette.muted),
+                                wer_val,
+                            ],
+                            spacing=2,
+                        ),
+                        ft.Column(
+                            [
+                                ft.Text("CONFIDENCE", size=11, font_family="monospace", color=palette.muted),
+                                conf_val,
+                            ],
+                            spacing=2,
+                        ),
                     ],
-                    alignment=ft.MainAxisAlignment.SPACE_AROUND,
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                 ),
-                ft.Divider(color=palette.border),
+                ft.Divider(height=12, color=palette.border),
                 forensic_note_text,
                 ft.Row(
                     [
                         ft.OutlinedButton("Export Forensic Report", on_click=on_export_click),
                         status_text,
                     ],
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    spacing=12,
                     wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
             ],
             spacing=12,
         ),
-        padding=18,
-        bgcolor=palette.surface,
-        border=ft.Border.all(1, palette.border),
-        border_radius=6,
-        expand=1,
     )
-

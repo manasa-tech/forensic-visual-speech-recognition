@@ -11,10 +11,18 @@ from exporter import save_forensic_report
 from forensic_engine import (
     compute_sha256_bytes,
     compute_sha256_file,
-    generate_mouth_roi_paths,
+    generate_mouth_roi_frames,
     run_vsr_analysis,
 )
 from theme import get_palette
+
+
+def _make_roi_image(item: dict) -> ft.Image:
+    b64 = item["base64"]
+    try:
+        return ft.Image(src_base64=b64, width=100, height=50, fit=ft.BoxFit.FILL)
+    except TypeError:
+        return ft.Image(src=f"data:image/png;base64,{b64}", width=100, height=50, fit=ft.BoxFit.FILL)
 
 
 def main(page: ft.Page):
@@ -94,7 +102,7 @@ def main(page: ft.Page):
 
     def refresh_roi_strip():
         p = get_palette(state["use_paper"])
-        frame_paths = generate_mouth_roi_paths(
+        frame_items = generate_mouth_roi_frames(
             seed_hex=state["sha256"],
             num_frames=8,
             blur_radius=state["blur"],
@@ -107,7 +115,7 @@ def main(page: ft.Page):
             ft.Container(
                 content=ft.Column(
                     [
-                        ft.Image(src=img_path, width=100, height=50, fit=ft.BoxFit.FILL),
+                        _make_roi_image(item),
                         ft.Text(f"F{idx + 1:02d}", size=10, font_family="monospace", color=p.muted),
                     ],
                     spacing=2,
@@ -118,7 +126,7 @@ def main(page: ft.Page):
                 border=ft.Border.all(1, p.border),
                 border_radius=4,
             )
-            for idx, img_path in enumerate(frame_paths)
+            for idx, item in enumerate(frame_items)
         ]
 
     def run_inference(_=None):

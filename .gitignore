@@ -1,2 +1,5 @@
 ﻿
 outputs/roi_preview/
+
+__pycache__/
+*.py[cod]

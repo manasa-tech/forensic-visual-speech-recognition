@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import base64
 import hashlib
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -7,7 +8,7 @@ import zlib
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageFilter
 
 ROI_PREVIEW_DIR = Path("outputs/roi_preview")
 DEFAULT_CHECKPOINT_PATH = Path("outputs/forensic_vsr_ctc.pt")
@@ -32,16 +33,36 @@ def compute_sha256_file(path_str: str | Path) -> str:
     return h.hexdigest()
 
 
+def _synthetic_roi_frames(seed_hex: str, num_frames: int = 8) -> List[np.ndarray]:
+    seed_int = zlib.crc32(seed_hex.encode("utf-8"))
+    rng = np.random.default_rng(seed_int)
+    frames: List[np.ndarray] = []
+
+    for idx in range(num_frames):
+        phase = (idx / max(1, num_frames - 1)) * np.pi
+        openness = 0.25 + 0.75 * abs(np.sin(phase))
+
+        img = Image.new("L", (100, 50), color=38)
+        draw = ImageDraw.Draw(img)
+
+        draw.ellipse([14, 8, 86, 44], fill=58)
+        lip_h = max(3, int(round(8 * openness)))
+        draw.ellipse([26, 25 - lip_h, 74, 25 + lip_h], fill=135)
+        draw.ellipse([32, 25 - max(1, lip_h // 2), 68, 25 + max(1, lip_h // 2)], fill=22)
+
+        noise = rng.integers(-6, 7, size=(50, 100), dtype=np.int16)
+        arr = np.clip(np.asarray(img, dtype=np.int16) + noise, 0, 255).astype(np.uint8)
+        frames.append(arr)
+
+    return frames
+
+
 def _load_video_roi_frames(
     video_path: Optional[str],
     seed_hex: str,
     num_frames: int = 8,
     fps: int = 25,
 ) -> tuple[List[np.ndarray], Optional[np.ndarray], str]:
-    """
-    Returns (roi_frames_u8_50x100, tensor_1tchw_or_none, extraction_source).
-    Uses MediaPipe Face Landmarker via ml_pipeline.roi_extractor when a real video is given.
-    """
     if video_path and Path(video_path).exists():
         try:
             from ml_pipeline.roi_extractor import extract_video_mouth_tensor
@@ -63,31 +84,6 @@ def _load_video_roi_frames(
     return _synthetic_roi_frames(seed_hex, num_frames), None, "Synthetic GRID Mouth ROI"
 
 
-def _synthetic_roi_frames(seed_hex: str, num_frames: int = 8) -> List[np.ndarray]:
-    seed_int = zlib.crc32(seed_hex.encode("utf-8"))
-    rng = np.random.default_rng(seed_int)
-    frames: List[np.ndarray] = []
-
-    for idx in range(num_frames):
-        phase = (idx / max(1, num_frames - 1)) * np.pi
-        openness = 0.25 + 0.75 * abs(np.sin(phase))
-
-        img = Image.new("L", (100, 50), color=38)
-        draw = ImageDraw.Draw(img)
-
-        # Cheek/jaw shading & mouth cavity
-        draw.ellipse([14, 8, 86, 44], fill=58)
-        lip_h = max(3, int(round(8 * openness)))
-        draw.ellipse([26, 25 - lip_h, 74, 25 + lip_h], fill=135)
-        draw.ellipse([32, 25 - max(1, lip_h // 2), 68, 25 + max(1, lip_h // 2)], fill=22)
-
-        noise = rng.integers(-6, 7, size=(50, 100), dtype=np.int16)
-        arr = np.clip(np.asarray(img, dtype=np.int16) + noise, 0, 255).astype(np.uint8)
-        frames.append(arr)
-
-    return frames
-
-
 def _apply_degradation_to_frame(
     frame_u8: np.ndarray,
     blur_radius: float,
@@ -98,9 +94,7 @@ def _apply_degradation_to_frame(
 
     factor = max(0.2, contrast_pct / 100.0)
     if contrast_pct != 100:
-        img = ImageOps.autocontrast(img, cutoff=0) if False else Image.eval(
-            img, lambda p: max(0, min(255, int(round((p - 128) * factor + 128))))
-        )
+        img = Image.eval(img, lambda p: max(0, min(255, int(round((p - 128) * factor + 128)))))
 
     low_w = max(16, min(100, int(res_width)))
     low_h = max(8, int(round(50 * (low_w / 100.0))))
@@ -114,6 +108,40 @@ def _apply_degradation_to_frame(
     return np.asarray(img, dtype=np.uint8)
 
 
+def generate_mouth_roi_frames(
+    seed_hex: str,
+    num_frames: int = 8,
+    blur_radius: float = 0.0,
+    res_width: int = 100,
+    contrast_pct: int = 100,
+    video_path: Optional[str] = None,
+    fps: int = 25,
+) -> List[Dict[str, str]]:
+    ROI_PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    raw_frames, _, _ = _load_video_roi_frames(
+        video_path=video_path,
+        seed_hex=seed_hex,
+        num_frames=num_frames,
+        fps=fps,
+    )
+
+    items: List[Dict[str, str]] = []
+    prefix = seed_hex[:10]
+    for idx, frame in enumerate(raw_frames):
+        degraded = _apply_degradation_to_frame(frame, blur_radius, res_width, contrast_pct)
+        out_file = ROI_PREVIEW_DIR / f"{prefix}_f{idx:02d}_b{blur_radius:.1f}_w{res_width}_c{contrast_pct}.png"
+        Image.fromarray(degraded, mode="L").save(out_file)
+        png_bytes = out_file.read_bytes()
+        b64_png = base64.b64encode(png_bytes).decode("ascii")
+        items.append(
+            {
+                "path": str(out_file.resolve()),
+                "base64": b64_png,
+            }
+        )
+    return items
+
+
 def generate_mouth_roi_paths(
     seed_hex: str,
     num_frames: int = 8,
@@ -123,22 +151,15 @@ def generate_mouth_roi_paths(
     video_path: Optional[str] = None,
     fps: int = 25,
 ) -> List[str]:
-    ROI_PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
-    raw_frames, _, _ = _load_video_roi_frames(
-        video_path=video_path,
+    return [item["path"] for item in generate_mouth_roi_frames(
         seed_hex=seed_hex,
         num_frames=num_frames,
+        blur_radius=blur_radius,
+        res_width=res_width,
+        contrast_pct=contrast_pct,
+        video_path=video_path,
         fps=fps,
-    )
-
-    paths: List[str] = []
-    prefix = seed_hex[:10]
-    for idx, frame in enumerate(raw_frames):
-        degraded = _apply_degradation_to_frame(frame, blur_radius, res_width, contrast_pct)
-        out_file = ROI_PREVIEW_DIR / f"{prefix}_f{idx:02d}_b{blur_radius:.1f}_w{res_width}_c{contrast_pct}.png"
-        Image.fromarray(degraded, mode="L").save(out_file)
-        paths.append(str(out_file.resolve()))
-    return paths
+    )]
 
 
 def _run_pytorch_ctc_if_available(
@@ -164,7 +185,7 @@ def _run_pytorch_ctc_if_available(
             fps=fps,
             contrast_pct=contrast_pct,
         )
-        x = x.unsqueeze(0)  # (1, 1, T, 50, 100)
+        x = x.unsqueeze(0)
 
         model = ForensicVSRModel()
         if checkpoint_path.exists():

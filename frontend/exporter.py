@@ -1,27 +1,27 @@
 ﻿from __future__ import annotations
 
-import json
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 from typing import Any, Dict
 
+REPORTS_DIR = Path("outputs/reports")
 
-def save_forensic_report(payload: Dict[str, Any], output_dir: str = "outputs/reports") -> Path:
-    out_path = Path(output_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
 
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    case_slug = "".join(c if c.isalnum() or c in "-_" else "_" for c in payload.get("case_id", "CASE"))
-    file_path = out_path / f"{case_slug}_{ts}_audit.json"
+def save_forensic_report(payload: Dict[str, Any]) -> str:
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    safe_case = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(payload.get("case_id", "CASE")))
+    out_path = REPORTS_DIR / f"{safe_case}_{ts}.json"
 
-    report = {
-        "generated_utc": datetime.now(timezone.utc).isoformat(),
-        "system": "Forensic VSR (3D CNN + 2x BiLSTM + CTC)",
-        "evidentiary_disclaimer": (
-            "Corroborative investigative lead only; not standalone proof of speech."
+    record = {
+        "schema_version": "1.0.0",
+        "generated_at_utc": ts,
+        "disclaimer": (
+            "Corroborative forensic lead only. Visual speech recognition outputs must be "
+            "verified with independent evidence and phonetic/viseme examination."
         ),
         **payload,
     }
-    file_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    return file_path
-
+    out_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    return str(out_path)
