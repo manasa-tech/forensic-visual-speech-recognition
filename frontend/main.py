@@ -38,7 +38,6 @@ def main(page: ft.Page):
     page.bgcolor = palette.canvas
     page.theme_mode = palette.theme_mode
 
-    # Shared UI controls
     case_input = ft.TextField(
         value=state["case_id"],
         label="Case ID",
@@ -101,6 +100,8 @@ def main(page: ft.Page):
             blur_radius=state["blur"],
             res_width=state["res_width"],
             contrast_pct=state["contrast"],
+            video_path=state["video_path"],
+            fps=state["fps"],
         )
         roi_row.controls = [
             ft.Container(
@@ -157,6 +158,7 @@ def main(page: ft.Page):
     def on_fps_change(e):
         state["fps"] = int(e.control.value)
         fps_label.value = f"Rate: {state['fps']} FPS"
+        refresh_roi_strip()
         page.update()
 
     def on_contrast_change(e):
@@ -165,18 +167,20 @@ def main(page: ft.Page):
         refresh_roi_strip()
         page.update()
 
-    def on_file_picked(e: ft.FilePickerResultEvent):
-        if e.files and len(e.files) > 0:
-            picked = e.files[0]
+    async def on_pick_video(_):
+        picker = ft.FilePicker()
+        files = await picker.pick_files(
+            allow_multiple=False,
+            file_type=ft.FilePickerFileType.VIDEO,
+        )
+        if files and len(files) > 0:
+            picked = files[0]
             if picked.path:
                 state["video_path"] = picked.path
                 state["sha256"] = compute_sha256_file(picked.path)
                 file_path_text.value = f"Source: {picked.name}"
                 sha_text.value = f"SHA-256: {state['sha256'][:16]}...{state['sha256'][-12:]}"
                 run_inference()
-
-    file_picker = ft.FilePicker(on_result=on_file_picked)
-    page.overlay.append(file_picker)
 
     def on_export_click(_):
         saved_path = save_forensic_report(
@@ -238,10 +242,7 @@ def main(page: ft.Page):
             res_label=res_label,
             fps_label=fps_label,
             contrast_label=contrast_label,
-            on_pick_video=lambda _: file_picker.pick_files(
-                allow_multiple=False,
-                file_type=ft.FilePickerFileType.VIDEO,
-            ),
+            on_pick_video=on_pick_video,
             on_run_inference=run_inference,
             on_blur_change=on_blur_change,
             on_res_change=on_res_change,
@@ -283,6 +284,3 @@ def main(page: ft.Page):
 
 if __name__ == "__main__":
     ft.run(main)
-
-
-
