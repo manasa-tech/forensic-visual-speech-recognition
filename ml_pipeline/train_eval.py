@@ -3,251 +3,191 @@
 import argparse
 import json
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List
 
-import cv2
-import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from ml_pipeline.dataset import GridForensicDataset, ctc_collate_fn
-from ml_pipeline.model import BLANK_IDX, ForensicVSRModel, greedy_ctc_decode
+from ml_pipeline.model import ForensicVSRModel, encode_text_ctc, greedy_ctc_decode
 
 
-def edit_distance(seq_a: Sequence, seq_b: Sequence) -> int:
-    """Levenshtein edit distance between two word or character sequences."""
-    n, m = len(seq_a), len(seq_b)
-    dp = list(range(m + 1))
-    for i in range(1, n + 1):
-        prev = dp[0]
-        dp[0] = i
-        for j in range(1, m + 1):
-            temp = dp[j]
+def _edit_distance(seq_a: List[str], seq_b: List[str]) -> int:
+    m, n = len(seq_a), len(seq_b)
+    dp = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(m + 1):
+        dp[i][0] = i
+    for j in range(n + 1):
+        dp[0][j] = j
+    for i in range(1, m + 1):
+        for j in range(1, n + 1):
             cost = 0 if seq_a[i - 1] == seq_b[j - 1] else 1
-            dp[j] = min(dp[j] + 1, dp[j - 1] + 1, prev + cost)
-            prev = temp
-    return dp[m]
+            dp[i][j] = min(
+                dp[i - 1][j] + 1,
+                dp[i][j - 1] + 1,
+                dp[i - 1][j - 1] + cost,
+            )
+    return dp[m][n]
 
 
 def compute_cer(reference: str, hypothesis: str) -> float:
-    ref_chars = list(reference.strip().upper())
-    hyp_chars = list(hypothesis.strip().upper())
+    ref_chars = list(" ".join(reference.upper().split()))
+    hyp_chars = list(" ".join(hypothesis.upper().split()))
     if not ref_chars:
-        return 0.0 if not hyp_chars else 100.0
-    return round((edit_distance(ref_chars, hyp_chars) / len(ref_chars)) * 100.0, 2)
+        return 0.0
+    return round((_edit_distance(ref_chars, hyp_chars) / len(ref_chars)) * 100.0, 2)
 
 
 def compute_wer(reference: str, hypothesis: str) -> float:
-    ref_words = reference.strip().upper().split()
-    hyp_words = hypothesis.strip().upper().split()
+    ref_words = reference.upper().split()
+    hyp_words = hypothesis.upper().split()
     if not ref_words:
-        return 0.0 if not hyp_words else 100.0
-    return round((edit_distance(ref_words, hyp_words) / len(ref_words)) * 100.0, 2)
+        return 0.0
+    return round((_edit_distance(ref_words, hyp_words) / len(ref_words)) * 100.0, 2)
 
 
 def apply_forensic_degradation(
-    tensor_1tchw: torch.Tensor,
+    x_1tchw: torch.Tensor,
     blur_radius: float = 0.0,
     res_width: int = 100,
     fps: int = 25,
     contrast_pct: int = 100,
 ) -> torch.Tensor:
-    """
-    Applies forensic degradations to a (1, T, 50, 100) float tensor in [0.0, 1.0].
-    """
-    arr = tensor_1tchw.squeeze(0).detach().cpu().numpy()  # (T, 50, 100)
-    t_len = arr.shape[0]
+    """Applies blur, width downsampling, FPS subsampling, and contrast scaling to (1, T, 50, 100)."""
+    x = x_1tchw.clone().float()
 
-    # Temporal FPS subsampling (assuming 25 FPS nominal)
-    if 0 < fps < 25 and t_len > 1:
-        step = max(1, int(round(25.0 / fps)))
-        indices = list(range(0, t_len, step)) or [0]
-        arr = arr[indices]
+    factor = max(0.2, contrast_pct / 100.0)
+    if contrast_pct != 100:
+        x = torch.clamp((x - 0.5) * factor + 0.5, 0.0, 1.0)
 
-    out_frames: List[np.ndarray] = []
-    contrast_factor = max(0.2, contrast_pct / 100.0)
     low_w = max(16, min(100, int(res_width)))
     low_h = max(8, int(round(50 * (low_w / 100.0))))
+    if low_w < 100:
+        small = F.interpolate(x, size=(low_h, low_w), mode="bilinear", align_corners=False)
+        x = F.interpolate(small, size=(50, 100), mode="bilinear", align_corners=False)
 
-    for frame in arr:
-        f = np.clip(frame, 0.0, 1.0)
-        if contrast_pct != 100:
-            f = np.clip((f - 0.5) * contrast_factor + 0.5, 0.0, 1.0)
+    if 0 < fps < 25:
+        step = max(1, int(round(25 / fps)))
+        x = x[:, ::step, :, :]
+        if x.shape[1] == 0:
+            x = x_1tchw[:, :1, :, :].clone().float()
 
-        u8 = (f * 255.0).astype(np.uint8)
+    if blur_radius > 0.0:
+        k = int(round(blur_radius)) * 2 + 1
+        k = max(3, min(15, k if k % 2 == 1 else k + 1))
+        pad = k // 2
+        x_4d = x.squeeze(0).unsqueeze(1)  # (T, 1, 50, 100)
+        passes = max(1, int(round(blur_radius / 2.5)))
+        for _ in range(passes):
+            x_4d = F.avg_pool2d(F.pad(x_4d, (pad, pad, pad, pad), mode="reflect"), kernel_size=k, stride=1)
+        x = x_4d.squeeze(1).unsqueeze(0)
 
-        if low_w < 100:
-            small = cv2.resize(u8, (low_w, low_h), interpolation=cv2.INTER_LINEAR)
-            u8 = cv2.resize(small, (100, 50), interpolation=cv2.INTER_LINEAR)
-
-        if blur_radius > 0.0:
-            ksize = max(3, int(round(blur_radius * 2)) | 1)
-            u8 = cv2.GaussianBlur(u8, (ksize, ksize), sigmaX=blur_radius)
-
-        out_frames.append(u8.astype(np.float32) / 255.0)
-
-    stacked = np.stack(out_frames, axis=0)  # (T', 50, 100)
-    return torch.from_numpy(stacked).unsqueeze(0).to(tensor_1tchw.device)
-
-
-def train_one_epoch(
-    model: nn.Module,
-    loader: DataLoader,
-    optimizer: torch.optim.Optimizer,
-    criterion: nn.CTCLoss,
-    device: torch.device,
-) -> float:
-    model.train()
-    total_loss = 0.0
-    steps = 0
-
-    for batch_x, flat_targets, in_lens, tgt_lens, _ in loader:
-        batch_x = batch_x.to(device)
-        flat_targets = flat_targets.to(device)
-        in_lens = in_lens.to(device)
-        tgt_lens = tgt_lens.to(device)
-
-        optimizer.zero_grad()
-        log_probs_tbc, feat_lens = model(batch_x)
-        effective_in_lens = torch.minimum(feat_lens, in_lens)
-
-        loss = criterion(log_probs_tbc, flat_targets, effective_in_lens, tgt_lens)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
-        optimizer.step()
-
-        total_loss += float(loss.item())
-        steps += 1
-
-    return round(total_loss / max(1, steps), 4)
+    return torch.clamp(x, 0.0, 1.0)
 
 
-@torch.no_grad()
-def evaluate_dataset(
-    model: nn.Module,
-    loader: DataLoader,
-    device: torch.device,
-    blur_radius: float = 0.0,
-    res_width: int = 100,
-    fps: int = 25,
-    contrast_pct: int = 100,
-) -> Dict[str, float]:
-    model.eval()
-    cers: List[float] = []
-    wers: List[float] = []
-
-    for batch_x, _, _, _, transcripts in loader:
-        degraded_list = [
-            apply_forensic_degradation(
-                batch_x[i],
-                blur_radius=blur_radius,
-                res_width=res_width,
-                fps=fps,
-                contrast_pct=contrast_pct,
-            )
-            for i in range(batch_x.shape[0])
-        ]
-        max_t = max(item.shape[1] for item in degraded_list)
-        padded = [
-            torch.cat([item, torch.zeros((1, max_t - item.shape[1], 50, 100))], dim=1)
-            if item.shape[1] < max_t
-            else item
-            for item in degraded_list
-        ]
-        x_in = torch.stack(padded, dim=0).to(device)
-
-        log_probs_tbc, _ = model(x_in)
-        preds = greedy_ctc_decode(log_probs_tbc)
-
-        for ref, hyp in zip(transcripts, preds):
-            cers.append(compute_cer(ref, hyp))
-            wers.append(compute_wer(ref, hyp))
-
-    return {
-        "cer_pct": round(float(np.mean(cers)) if cers else 0.0, 2),
-        "wer_pct": round(float(np.mean(wers)) if wers else 0.0, 2),
-        "samples": len(cers),
-    }
-
-
-def run_stress_suite(
-    model: nn.Module,
-    loader: DataLoader,
-    device: torch.device,
-    out_json: Path = Path("outputs/reports/stress_eval.json"),
-) -> List[Dict]:
+def run_stress_suite(model: nn.Module, base_x_1tchw: torch.Tensor, reference: str) -> List[Dict]:
     scenarios = [
-        {"name": "Clean Nominal", "blur": 0.0, "width": 100, "fps": 25, "contrast": 100},
-        {"name": "Gaussian Blur (6px)", "blur": 6.0, "width": 100, "fps": 25, "contrast": 100},
-        {"name": "Low Res (36px)", "blur": 0.0, "width": 36, "fps": 25, "contrast": 100},
-        {"name": "Low FPS (10 FPS)", "blur": 0.0, "width": 100, "fps": 10, "contrast": 100},
-        {"name": "Low Contrast (55%)", "blur": 0.0, "width": 100, "fps": 25, "contrast": 55},
-        {"name": "Compound CCTV", "blur": 4.0, "width": 48, "fps": 12, "contrast": 65},
+        {"name": "clean_25fps", "blur": 0.0, "width": 100, "fps": 25, "contrast": 100},
+        {"name": "cctv_blur_4.5px", "blur": 4.5, "width": 100, "fps": 25, "contrast": 100},
+        {"name": "lowres_36px_12fps", "blur": 2.0, "width": 36, "fps": 12, "contrast": 100},
+        {"name": "heavy_cctv_stress", "blur": 7.5, "width": 28, "fps": 8, "contrast": 65},
     ]
 
+    model.eval()
     results: List[Dict] = []
-    for cfg in scenarios:
-        metrics = evaluate_dataset(
-            model=model,
-            loader=loader,
-            device=device,
-            blur_radius=cfg["blur"],
-            res_width=cfg["width"],
-            fps=cfg["fps"],
-            contrast_pct=cfg["contrast"],
-        )
-        results.append({**cfg, **metrics})
-
-    out_json.parent.mkdir(parents=True, exist_ok=True)
-    out_json.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    with torch.no_grad():
+        for sc in scenarios:
+            deg_x = apply_forensic_degradation(
+                base_x_1tchw,
+                blur_radius=sc["blur"],
+                res_width=sc["width"],
+                fps=sc["fps"],
+                contrast_pct=sc["contrast"],
+            )
+            batch_x = deg_x.unsqueeze(0)  # (1, 1, T, 50, 100)
+            log_probs_tbc, _ = model(batch_x)
+            hyp = greedy_ctc_decode(log_probs_tbc)[0]
+            results.append(
+                {
+                    "scenario": sc["name"],
+                    "transcript": hyp,
+                    "reference": reference,
+                    "cer": compute_cer(reference, hyp),
+                    "wer": compute_wer(reference, hyp),
+                }
+            )
     return results
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Forensic VSR Training & Stress Evaluation")
+    parser = argparse.ArgumentParser(description="Train & stress-evaluate ForensicVSRModel on GRID")
     parser.add_argument("--data-root", type=str, default="data/grid")
     parser.add_argument("--epochs", type=int, default=1)
-    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--checkpoint", type=str, default="outputs/forensic_vsr_ctc.pt")
+    parser.add_argument("--output-dir", type=str, default="outputs")
     args = parser.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = ForensicVSRModel().to(device)
-    criterion = nn.CTCLoss(blank=BLANK_IDX, zero_infinity=True)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    out_dir = Path(args.output_dir)
+    reports_dir = out_dir / "reports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    reports_dir.mkdir(parents=True, exist_ok=True)
 
-    train_ds = GridForensicDataset(data_root=args.data_root, exclude_speakers=("s21",))
-    val_s21_ds = GridForensicDataset(
-        data_root=args.data_root,
-        exclude_speakers=(),
-        include_speakers=("s21",),
-    )
+    dataset = GridForensicDataset(data_root=args.data_root, exclude_speakers=("s21",))
+    model = ForensicVSRModel()
+    ctc_loss_fn = nn.CTCLoss(blank=0, zero_infinity=True)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
 
-    if len(train_ds) > 0:
-        train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, collate_fn=ctc_collate_fn)
+    if len(dataset) > 0:
+        loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, collate_fn=ctc_collate_fn)
+        model.train()
         for epoch in range(1, args.epochs + 1):
-            loss = train_one_epoch(model, train_loader, optimizer, criterion, device)
-            print(f"Epoch {epoch}/{args.epochs} · CTC Loss: {loss}")
+            total_loss = 0.0
+            for batch_x, flat_targets, in_lens, tgt_lens, _ in loader:
+                optimizer.zero_grad()
+                log_probs_tbc, feat_lens = model(batch_x)
+                loss = ctc_loss_fn(log_probs_tbc, flat_targets, feat_lens, tgt_lens)
+                loss.backward()
+                optimizer.step()
+                total_loss += float(loss.item())
+            print(f"Epoch {epoch}/{args.epochs} | CTC Loss: {total_loss / max(1, len(loader)):.4f}")
 
-        Path(args.checkpoint).parent.mkdir(parents=True, exist_ok=True)
-        torch.save(model.state_dict(), args.checkpoint)
-        print(f"Saved checkpoint to {args.checkpoint}")
+        sample_x, _, _, _, sample_ref = dataset[0]
+        base_x = sample_x
+        reference = sample_ref
     else:
-        print(f"No GRID clips found under '{args.data_root}' (excluding s21); running dry-run stress suite.")
-        dummy_x = torch.rand(2, 1, 20, 50, 100)
-        dummy_batch = [(dummy_x, torch.tensor([1, 2, 3]), 20, 3, "PLACE GREEN AT J TWO PLEASE")]
-        dry_loader = DataLoader(dummy_batch, batch_size=2, collate_fn=ctc_collate_fn)
-        stress = run_stress_suite(model, dry_loader, device)
-        print(json.dumps(stress, indent=2))
-        return
+        print(f"No GRID video files found under '{args.data_root}' (s21 excluded). Running dry-run tensor pass.")
+        base_x = torch.rand((1, 30, 50, 100), dtype=torch.float32)
+        reference = "PLACE GREEN AT J TWO PLEASE"
+        sample_target = encode_text_ctc(reference)
+        for epoch in range(1, args.epochs + 1):
+            optimizer.zero_grad()
+            log_probs_tbc, feat_lens = model(base_x.unsqueeze(0))
+            tgt_lens = torch.tensor([sample_target.numel()], dtype=torch.long)
+            loss = ctc_loss_fn(log_probs_tbc, sample_target, feat_lens, tgt_lens)
+            loss.backward()
+            optimizer.step()
+            print(f"Dry-run epoch {epoch}/{args.epochs} | CTC Loss: {float(loss.item()):.4f}")
 
-    if len(val_s21_ds) > 0:
-        val_loader = DataLoader(val_s21_ds, batch_size=args.batch_size, shuffle=False, collate_fn=ctc_collate_fn)
-        stress = run_stress_suite(model, val_loader, device)
-        print("Unseen Speaker s21 Stress Results:")
-        print(json.dumps(stress, indent=2))
+    checkpoint_path = out_dir / "forensic_vsr_ctc.pt"
+    torch.save(model.state_dict(), checkpoint_path)
+
+    stress_results = run_stress_suite(model, base_x, reference)
+    report_path = reports_dir / "stress_eval.json"
+    report_path.write_text(
+        json.dumps(
+            {
+                "checkpoint": str(checkpoint_path),
+                "excluded_speakers": ["s21"],
+                "results": stress_results,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    print(f"Saved checkpoint to {checkpoint_path} and report to {report_path}")
 
 
 if __name__ == "__main__":

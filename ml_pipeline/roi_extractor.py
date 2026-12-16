@@ -6,9 +6,9 @@ import urllib.request
 
 import cv2
 import mediapipe as mp
-import numpy as np
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision as mp_vision
+import numpy as np
 
 MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/"
@@ -133,5 +133,5 @@ def extract_video_mouth_tensor(
         roi_frames.append(np.zeros((50, 100), dtype=np.uint8))
 
     stacked = np.stack(roi_frames, axis=0).astype(np.float32) / 255.0
-    tensor_1tchW = np.expand_dims(stacked, axis=0)
-    return tensor_1tchW, roi_frames
+    tensor_1tchw = np.expand_dims(stacked, axis=0)  # (1, T, 50, 100)
+    return tensor_1tchw, roi_frames

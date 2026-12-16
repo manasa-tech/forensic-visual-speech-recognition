@@ -1,38 +1,49 @@
-﻿import threading
+﻿from pathlib import Path
+import threading
 import time
 import cv2
 import flet as ft
 import numpy as np
 from PIL import Image, ImageDraw
-import base64
-import io
+
+OUT_DIR = Path("outputs/webcam_test")
 
 
-def _frame_to_b64(gray_u8: np.ndarray, w: int = 320, h: int = 180) -> str:
-    resized = cv2.resize(gray_u8, (w, h), interpolation=cv2.INTER_AREA)
-    img = Image.fromarray(resized, mode="L")
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return base64.b64encode(buf.getvalue()).decode("ascii")
+def _save_gray_png(gray_u8: np.ndarray, out_path: Path, target_w: int, target_h: int) -> str:
+    resized = cv2.resize(gray_u8, (target_w, target_h), interpolation=cv2.INTER_AREA)
+    Image.fromarray(resized, mode="L").save(out_path)
+    return str(out_path.resolve())
+
+
+def _make_placeholder(w: int, h: int, label: str, out_path: Path) -> str:
+    img = Image.new("L", (w, h), color=90)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([4, 4, w - 5, h - 5], outline=210, width=2)
+    draw.text((12, h // 2 - 6), label, fill=240)
+    img.save(out_path)
+    return str(out_path.resolve())
 
 
 def main(page: ft.Page):
     page.title = "Live Webcam Mouth ROI Test"
     page.padding = 20
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     running = {"active": False}
     status = ft.Text("Camera stopped.", font_family="monospace", size=12)
-    cam_img = ft.Image(width=480, height=270, fit=ft.BoxFit.CONTAIN)
-    roi_img = ft.Image(width=200, height=100, fit=ft.BoxFit.FILL)
 
-    def set_b64(img_ctrl: ft.Image, b64: str):
-        try:
-            img_ctrl.src_base64 = b64
-        except AttributeError:
-            img_ctrl.src = f"data:image/png;base64,{b64}"
+    cam_placeholder = _make_placeholder(320, 180, "WEBCAM PREVIEW", OUT_DIR / "cam_idle.png")
+    roi_placeholder = _make_placeholder(100, 50, "ROI 100x50", OUT_DIR / "roi_idle.png")
+
+    cam_img = ft.Image(src=cam_placeholder, width=480, height=270, fit=ft.BoxFit.CONTAIN, gapless_playback=True)
+    roi_img = ft.Image(src=roi_placeholder, width=200, height=100, fit=ft.BoxFit.FILL, gapless_playback=True)
 
     def capture_loop():
-        cap = cv2.VideoCapture(0)
+        cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            cap.release()
+            cap = cv2.VideoCapture(0)
+
         if not cap.isOpened():
             status.value = "Could not open webcam (index 0)."
             running["active"] = False
@@ -42,30 +53,40 @@ def main(page: ft.Page):
         status.value = "Camera streaming (press Stop Camera to release)."
         page.update()
 
+        tick = 0
         while running["active"]:
             ok, frame = cap.read()
-            if not ok:
+            if not ok or frame is None:
                 time.sleep(0.05)
                 continue
 
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             h, w = gray.shape
-            # Center-lower mouth region fallback (100x50 ROI)
             x1, x2 = max(0, w // 2 - 90), min(w, w // 2 + 90)
             y1, y2 = max(0, int(h * 0.55)), min(h, int(h * 0.78))
             mouth_crop = gray[y1:y2, x1:x2]
             roi_100x50 = (
                 cv2.resize(mouth_crop, (100, 50), interpolation=cv2.INTER_AREA)
                 if mouth_crop.size > 0
-                else np.zeros((50, 100), dtype=np.uint8)
+                else np.full((50, 100), 120, dtype=np.uint8)
             )
 
-            set_b64(cam_img, _frame_to_b64(gray, 480, 270))
-            set_b64(roi_img, _frame_to_b64(roi_100x50, 200, 100))
+            # Alternate two filenames so Flet reloads the image without caching stale frames
+            slot = tick % 2
+            cam_path = _save_gray_png(gray, OUT_DIR / f"cam_live_{slot}.png", 480, 270)
+            roi_path = _save_gray_png(roi_100x50, OUT_DIR / f"roi_live_{slot}.png", 100, 50)
+
+            cam_img.src = cam_path
+            roi_img.src = roi_path
+            status.value = f"Streaming frame #{tick + 1} ({w}x{h})"
             page.update()
-            time.sleep(0.06)
+
+            tick += 1
+            time.sleep(0.08)
 
         cap.release()
+        cam_img.src = cam_placeholder
+        roi_img.src = roi_placeholder
         status.value = "Camera released."
         page.update()
 
@@ -73,7 +94,7 @@ def main(page: ft.Page):
         if running["active"]:
             return
         running["active"] = True
-        threading.Thread(target=capture_loop, daemon=True).start()
+        page.run_thread(capture_loop)
 
     def stop_cam(_):
         running["active"] = False

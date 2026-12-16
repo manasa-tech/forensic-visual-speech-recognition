@@ -1,0 +1,36 @@
+{
+  "checkpoint": "outputs\\forensic_vsr_ctc.pt",
+  "excluded_speakers": [
+    "s21"
+  ],
+  "results": [
+    {
+      "scenario": "clean_25fps",
+      "transcript": "T T",
+      "reference": "PLACE GREEN AT J TWO PLEASE",
+      "cer": 88.89,
+      "wer": 100.0
+    },
+    {
+      "scenario": "cctv_blur_4.5px",
+      "transcript": "T",
+      "reference": "PLACE GREEN AT J TWO PLEASE",
+      "cer": 96.3,
+      "wer": 100.0
+    },
+    {
+      "scenario": "lowres_36px_12fps",
+      "transcript": "T",
+      "reference": "PLACE GREEN AT J TWO PLEASE",
+      "cer": 96.3,
+      "wer": 100.0
+    },
+    {
+      "scenario": "heavy_cctv_stress",
+      "transcript": "T",
+      "reference": "PLACE GREEN AT J TWO PLEASE",
+      "cer": 96.3,
+      "wer": 100.0
+    }
+  ]
+}
