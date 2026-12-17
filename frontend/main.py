@@ -18,12 +18,13 @@ from theme import get_palette
 
 
 def _make_roi_image(item: dict) -> ft.Image:
-    b64 = item["base64"]
-    try:
-        return ft.Image(src_base64=b64, width=100, height=50, fit=ft.BoxFit.FILL)
-    except TypeError:
-        return ft.Image(src=f"data:image/png;base64,{b64}", width=100, height=50, fit=ft.BoxFit.FILL)
-
+    return ft.Image(
+        src=item["path"],
+        width=100,
+        height=50,
+        fit=ft.BoxFit.FILL,
+        gapless_playback=True,
+    )
 
 def main(page: ft.Page):
     page.title = "Forensic VSR — Archival Visual Speech Workbench"
@@ -31,6 +32,7 @@ def main(page: ft.Page):
     page.scroll = ft.ScrollMode.AUTO
 
     state = {
+        "screen": "landing",  # "landing" -> "workbench"
         "use_paper": False,
         "case_id": "F-2026-GRID-S04",
         "sha256": compute_sha256_bytes(b"GRID_SPEAKER_S04_SILENT_SAMPLE"),
@@ -41,10 +43,6 @@ def main(page: ft.Page):
         "fps": 25,
         "contrast": 100,
     }
-
-    palette = get_palette(state["use_paper"])
-    page.bgcolor = palette.canvas
-    page.theme_mode = palette.theme_mode
 
     case_input = ft.TextField(
         value=state["case_id"],
@@ -57,17 +55,14 @@ def main(page: ft.Page):
         f"SHA-256: {state['sha256'][:16]}...{state['sha256'][-12:]}",
         font_family="monospace",
         size=12,
-        color=palette.accent,
     )
     status_text = ft.Text(
         "Ready · Local Workbench Simulation",
         size=12,
-        color=palette.muted,
     )
     file_path_text = ft.Text(
         "Source: GRID Unseen Speaker Preset (S04)",
         size=12,
-        color=palette.muted,
     )
 
     transcript_text = ft.Text(
@@ -75,22 +70,19 @@ def main(page: ft.Page):
         size=24,
         weight=ft.FontWeight.W_500,
         font_family="Georgia",
-        color=palette.ink,
     )
     ref_text = ft.Text(
         "GRID Reference: PLACE GREEN AT J TWO PLEASE",
         size=12,
         font_family="monospace",
-        color=palette.muted,
     )
-    cer_val = ft.Text("4.2%", size=20, weight=ft.FontWeight.BOLD, color=palette.ink)
-    wer_val = ft.Text("8.5%", size=20, weight=ft.FontWeight.BOLD, color=palette.ink)
-    conf_val = ft.Text("94.8%", size=20, weight=ft.FontWeight.BOLD, color=palette.accent)
+    cer_val = ft.Text("4.2%", size=20, weight=ft.FontWeight.BOLD)
+    wer_val = ft.Text("8.5%", size=20, weight=ft.FontWeight.BOLD)
+    conf_val = ft.Text("94.8%", size=20, weight=ft.FontWeight.BOLD)
     forensic_note_text = ft.Text(
         "Corroborative lead only; verify bilabial (/p/, /b/, /m/) and velar visemes.",
         size=12,
         italic=True,
-        color=palette.muted,
     )
 
     blur_label = ft.Text("Blur: 0.0 px", size=12, font_family="monospace")
@@ -213,10 +205,173 @@ def main(page: ft.Page):
 
     def on_toggle_theme(_):
         state["use_paper"] = not state["use_paper"]
-        p = get_palette(state["use_paper"])
-        page.bgcolor = p.canvas
-        page.theme_mode = p.theme_mode
+        render_screen()
+        page.update()
 
+    def go_to_workbench(_=None):
+        state["screen"] = "workbench"
+        render_screen()
+        page.update()
+
+    def go_to_landing(_=None):
+        state["screen"] = "landing"
+        render_screen()
+        page.update()
+
+    def _feature_card(p, step: str, title: str, body: str) -> ft.Container:
+        return ft.Container(
+            padding=20,
+            bgcolor=p.surface,
+            border=ft.Border.all(1, p.border),
+            border_radius=8,
+            content=ft.Column(
+                [
+                    ft.Text(step, size=11, weight=ft.FontWeight.BOLD, font_family="monospace", color=p.accent),
+                    ft.Text(title, size=17, weight=ft.FontWeight.W_600, font_family="Georgia", color=p.ink),
+                    ft.Text(body, size=13, color=p.muted),
+                ],
+                spacing=8,
+            ),
+        )
+
+    def _build_landing_view(p) -> ft.Column:
+        toggle_label = "Midnight Studio" if p.name == "Archival Paper" else "Archival Paper"
+
+        nav = ft.Container(
+            padding=ft.Padding.symmetric(horizontal=18, vertical=12),
+            bgcolor=p.surface,
+            border=ft.Border.all(1, p.border),
+            border_radius=8,
+            content=ft.Row(
+                [
+                    ft.Row(
+                        [
+                            ft.Text("FORENSIC VSR", size=15, weight=ft.FontWeight.BOLD, font_family="monospace", color=p.accent),
+                            ft.Text("·", size=16, color=p.muted),
+                            ft.Text("GRID CORPUS (S21 HELD-OUT)", size=12, font_family="monospace", color=p.muted),
+                        ],
+                        spacing=10,
+                        wrap=True,
+                    ),
+                    ft.Row(
+                        [
+                            ft.OutlinedButton(toggle_label, on_click=on_toggle_theme),
+                            ft.FilledButton(
+                                "Open Workbench",
+                                on_click=go_to_workbench,
+                                bgcolor=p.accent,
+                                color=p.accent_contrast,
+                            ),
+                        ],
+                        spacing=10,
+                        wrap=True,
+                    ),
+                ],
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                wrap=True,
+            ),
+        )
+
+        hero = ft.Container(
+            padding=30,
+            bgcolor=p.surface,
+            border=ft.Border.all(1, p.border),
+            border_radius=10,
+            content=ft.Column(
+                [
+                    ft.Text(
+                        "SILENT VISUAL SPEECH DECODING & CCTV STRESS LAB",
+                        size=12,
+                        weight=ft.FontWeight.BOLD,
+                        font_family="monospace",
+                        color=p.accent,
+                    ),
+                    ft.Text(
+                        "Archival Lip-Reading Workbench for Degraded Forensic Footage",
+                        size=30,
+                        weight=ft.FontWeight.W_600,
+                        font_family="Georgia",
+                        color=p.ink,
+                    ),
+                    ft.Text(
+                        "Extract 100×50 grayscale mouth ROIs with MediaPipe Face Landmarker, decode silent speech "
+                        "via a 3D CNN + 2-Layer BiLSTM + CTC network, and evaluate CER/WER under optical blur, "
+                        "downsampling, reduced FPS, and contrast shifts.",
+                        size=14,
+                        color=p.muted,
+                    ),
+                    ft.Row(
+                        [
+                            ft.FilledButton(
+                                "Launch Forensic Workbench",
+                                on_click=go_to_workbench,
+                                bgcolor=p.accent,
+                                color=p.accent_contrast,
+                            ),
+                        ],
+                        spacing=12,
+                    ),
+                ],
+                spacing=14,
+            ),
+        )
+
+        cards = ft.ResponsiveRow(
+            [
+                ft.Column(
+                    [
+                        _feature_card(
+                            p,
+                            "01 · CHAIN OF CUSTODY",
+                            "SHA-256 Evidence Hashing",
+                            "Fingerprints uploaded clips and logs case metadata, degradation parameters, and metrics to JSON reports.",
+                        )
+                    ],
+                    col={"sm": 12, "md": 4},
+                ),
+                ft.Column(
+                    [
+                        _feature_card(
+                            p,
+                            "02 · SPATIOTEMPORAL CTC",
+                            "3D CNN + 2× BiLSTM Model",
+                            "Processes (B, 1, T, 50, 100) mouth tensors around landmarks 61 & 291 to decode silent GRID utterances.",
+                        )
+                    ],
+                    col={"sm": 12, "md": 4},
+                ),
+                ft.Column(
+                    [
+                        _feature_card(
+                            p,
+                            "03 · STRESS SUITE",
+                            "CCTV Degradation Controls",
+                            "Adjusts blur, resolution width, frame rate, and contrast live to inspect ROI strip and transcript stability.",
+                        )
+                    ],
+                    col={"sm": 12, "md": 4},
+                ),
+            ],
+            run_spacing=16,
+        )
+
+        disclaimer = ft.Container(
+            padding=14,
+            bgcolor=p.inset,
+            border=ft.Border.all(1, p.border),
+            border_radius=6,
+            content=ft.Text(
+                "Forensic Notice: Visual speech recognition outputs serve strictly as corroborative investigative leads "
+                "and must be verified alongside independent evidence and viseme/phonetic review.",
+                size=12,
+                italic=True,
+                color=p.muted,
+            ),
+        )
+
+        return ft.Column([nav, hero, cards, disclaimer], spacing=18)
+
+    def _build_workbench_view(p) -> ft.Column:
         sha_text.color = p.accent
         status_text.color = p.muted
         file_path_text.color = p.muted
@@ -227,11 +382,6 @@ def main(page: ft.Page):
         conf_val.color = p.accent
         forensic_note_text.color = p.muted
 
-        rebuild_ui()
-        page.update()
-
-    def rebuild_ui():
-        p = get_palette(state["use_paper"])
         refresh_roi_strip()
 
         header = build_header_bar(
@@ -239,6 +389,7 @@ def main(page: ft.Page):
             case_input=case_input,
             sha_text=sha_text,
             on_toggle_theme=on_toggle_theme,
+            on_back_to_landing=go_to_landing,
         )
 
         left_panel = build_evidence_panel(
@@ -270,25 +421,35 @@ def main(page: ft.Page):
             on_export_click=on_export_click,
         )
 
-        page.controls = [
-            ft.Column(
-                [
-                    header,
-                    ft.ResponsiveRow(
-                        [
-                            ft.Column([left_panel], col={"sm": 12, "md": 6}),
-                            ft.Column([right_panel], col={"sm": 12, "md": 6}),
-                        ],
-                        run_spacing=16,
-                    ),
-                ],
-                spacing=16,
-            )
-        ]
+        return ft.Column(
+            [
+                header,
+                ft.ResponsiveRow(
+                    [
+                        ft.Column([left_panel], col={"sm": 12, "md": 6}),
+                        ft.Column([right_panel], col={"sm": 12, "md": 6}),
+                    ],
+                    run_spacing=16,
+                ),
+            ],
+            spacing=16,
+        )
 
-    rebuild_ui()
+    def render_screen():
+        p = get_palette(state["use_paper"])
+        page.bgcolor = p.canvas
+        page.theme_mode = p.theme_mode
+        if state["screen"] == "landing":
+            page.controls = [_build_landing_view(p)]
+        else:
+            page.controls = [_build_workbench_view(p)]
+
+    render_screen()
     page.update()
 
 
 if __name__ == "__main__":
     ft.run(main)
+
+
+

@@ -6,28 +6,28 @@
   "results": [
     {
       "scenario": "clean_25fps",
-      "transcript": "T T",
+      "transcript": "OLTLE",
       "reference": "PLACE GREEN AT J TWO PLEASE",
-      "cer": 88.89,
+      "cer": 85.19,
       "wer": 100.0
     },
     {
       "scenario": "cctv_blur_4.5px",
-      "transcript": "T",
+      "transcript": "OY",
       "reference": "PLACE GREEN AT J TWO PLEASE",
       "cer": 96.3,
       "wer": 100.0
     },
     {
       "scenario": "lowres_36px_12fps",
-      "transcript": "T",
+      "transcript": "O",
       "reference": "PLACE GREEN AT J TWO PLEASE",
       "cer": 96.3,
       "wer": 100.0
     },
     {
       "scenario": "heavy_cctv_stress",
-      "transcript": "T",
+      "transcript": "OY",
       "reference": "PLACE GREEN AT J TWO PLEASE",
       "cer": 96.3,
       "wer": 100.0

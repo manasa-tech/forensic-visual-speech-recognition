@@ -1,111 +1,126 @@
 ﻿from __future__ import annotations
 
-import base64
-import hashlib
+import sys
 from pathlib import Path
+_ROOT = str(Path(__file__).resolve().parent.parent)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+import hashlib
 from typing import Dict, List, Optional
-import zlib
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw
+import torch
 
-ROI_PREVIEW_DIR = Path("outputs/roi_preview")
-DEFAULT_CHECKPOINT_PATH = Path("outputs/forensic_vsr_ctc.pt")
+from ml_pipeline.model import ForensicVSRModel, greedy_ctc_decode
+from ml_pipeline.roi_extractor import extract_video_mouth_tensor
+from ml_pipeline.train_eval import apply_forensic_degradation, compute_cer, compute_wer
 
-SAMPLE_GRID_PHRASES = [
+GRID_PRESETS = [
     "BIN BLUE AT A TWO NOW",
+    "LAY RED IN F FOUR SOON",
     "PLACE GREEN AT J TWO PLEASE",
-    "LAY RED IN G FOUR AGAIN",
-    "SET WHITE BY L NINE SOON",
+    "SET WHITE BY G SEVEN AGAIN",
 ]
+
+PREVIEW_DIR = Path("outputs/roi_preview")
 
 
 def compute_sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def compute_sha256_file(path_str: str | Path) -> str:
+def compute_sha256_file(path: str | Path) -> str:
     h = hashlib.sha256()
-    with open(path_str, "rb") as f:
+    with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
 
 
-def _synthetic_roi_frames(seed_hex: str, num_frames: int = 8) -> List[np.ndarray]:
-    seed_int = zlib.crc32(seed_hex.encode("utf-8"))
-    rng = np.random.default_rng(seed_int)
-    frames: List[np.ndarray] = []
-
-    for idx in range(num_frames):
-        phase = (idx / max(1, num_frames - 1)) * np.pi
-        openness = 0.25 + 0.75 * abs(np.sin(phase))
-
-        img = Image.new("L", (100, 50), color=38)
-        draw = ImageDraw.Draw(img)
-
-        draw.ellipse([14, 8, 86, 44], fill=58)
-        lip_h = max(3, int(round(8 * openness)))
-        draw.ellipse([26, 25 - lip_h, 74, 25 + lip_h], fill=135)
-        draw.ellipse([32, 25 - max(1, lip_h // 2), 68, 25 + max(1, lip_h // 2)], fill=22)
-
-        noise = rng.integers(-6, 7, size=(50, 100), dtype=np.int16)
-        arr = np.clip(np.asarray(img, dtype=np.int16) + noise, 0, 255).astype(np.uint8)
-        frames.append(arr)
-
-    return frames
-
-
-def _load_video_roi_frames(
-    video_path: Optional[str],
-    seed_hex: str,
-    num_frames: int = 8,
-    fps: int = 25,
-) -> tuple[List[np.ndarray], Optional[np.ndarray], str]:
-    if video_path and Path(video_path).exists():
-        try:
-            from ml_pipeline.roi_extractor import extract_video_mouth_tensor
-
-            tensor_1tchw, raw_frames = extract_video_mouth_tensor(video_path, target_fps=fps)
-            if raw_frames:
-                sampled: List[np.ndarray] = []
-                total = len(raw_frames)
-                for i in range(num_frames):
-                    idx = min(total - 1, int(round(i * (total - 1) / max(1, num_frames - 1))))
-                    frame = raw_frames[idx]
-                    if frame.shape != (50, 100):
-                        frame = cv2.resize(frame, (100, 50), interpolation=cv2.INTER_AREA)
-                    sampled.append(frame.astype(np.uint8))
-                return sampled, tensor_1tchw, "MediaPipe ROI Extractor"
-        except Exception as exc:
-            return _synthetic_roi_frames(seed_hex, num_frames), None, f"Fallback ROI ({type(exc).__name__})"
-
-    return _synthetic_roi_frames(seed_hex, num_frames), None, "Synthetic GRID Mouth ROI"
-
-
-def _apply_degradation_to_frame(
-    frame_u8: np.ndarray,
-    blur_radius: float,
-    res_width: int,
-    contrast_pct: int,
+def _apply_degradation_2d(
+    gray_u8: np.ndarray,
+    blur_radius: float = 0.0,
+    res_width: int = 100,
+    contrast_pct: int = 100,
 ) -> np.ndarray:
-    img = Image.fromarray(frame_u8, mode="L")
+    img = gray_u8.astype(np.float32)
 
     factor = max(0.2, contrast_pct / 100.0)
     if contrast_pct != 100:
-        img = Image.eval(img, lambda p: max(0, min(255, int(round((p - 128) * factor + 128)))))
+        img = np.clip((img - 127.5) * factor + 127.5, 0.0, 255.0)
 
     low_w = max(16, min(100, int(res_width)))
     low_h = max(8, int(round(50 * (low_w / 100.0))))
     if low_w < 100:
-        small = img.resize((low_w, low_h), Image.Resampling.BILINEAR)
-        img = small.resize((100, 50), Image.Resampling.BILINEAR)
+        small = cv2.resize(img.astype(np.uint8), (low_w, low_h), interpolation=cv2.INTER_AREA)
+        img = cv2.resize(small, (100, 50), interpolation=cv2.INTER_LINEAR).astype(np.float32)
 
     if blur_radius > 0.0:
-        img = img.filter(ImageFilter.GaussianBlur(radius=float(blur_radius)))
+        k = int(round(blur_radius)) * 2 + 1
+        k = max(3, min(15, k if k % 2 == 1 else k + 1))
+        sigma = max(0.5, blur_radius * 0.6)
+        img = cv2.GaussianBlur(img.astype(np.uint8), (k, k), sigmaX=sigma).astype(np.float32)
 
-    return np.asarray(img, dtype=np.uint8)
+    return np.clip(img, 0.0, 255.0).astype(np.uint8)
+
+
+def _find_real_media_source(video_path: Optional[str]) -> Optional[Path]:
+    if video_path:
+        p = Path(video_path)
+        if p.exists() and p.is_file():
+            return p
+
+    for folder in (Path("outputs"), Path("data/grid"), Path("assets")):
+        if not folder.exists():
+            continue
+        for ext in ("*.mp4", "*.mpg", "*.avi", "*.mov", "*.png", "*.jpg", "*.jpeg"):
+            for match in sorted(folder.rglob(ext)):
+                if "roi_preview" in match.parts or "webcam_test" in match.parts:
+                    continue
+                return match
+    return None
+
+
+def _extract_raw_100x50_frames(source_path: Path, num_frames: int, fps: int) -> List[np.ndarray]:
+    suffix = source_path.suffix.lower()
+    if suffix in {".png", ".jpg", ".jpeg"}:
+        img = cv2.imread(str(source_path), cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            return []
+        roi = cv2.resize(img, (100, 50), interpolation=cv2.INTER_AREA).astype(np.uint8)
+        return [roi.copy() for _ in range(num_frames)]
+
+    _, roi_frames = extract_video_mouth_tensor(source_path, target_fps=max(1, fps))
+    if not roi_frames:
+        return []
+
+    if len(roi_frames) <= num_frames:
+        return [cv2.resize(f, (100, 50), interpolation=cv2.INTER_AREA).astype(np.uint8) for f in roi_frames]
+
+    idxs = np.linspace(0, len(roi_frames) - 1, num_frames, dtype=int)
+    return [
+        cv2.resize(roi_frames[int(i)], (100, 50), interpolation=cv2.INTER_AREA).astype(np.uint8)
+        for i in idxs
+    ]
+
+
+def _articulated_fallback_frames(num_frames: int) -> List[np.ndarray]:
+    frames: List[np.ndarray] = []
+    for i in range(num_frames):
+        img = Image.new("L", (100, 50), color=115)
+        draw = ImageDraw.Draw(img)
+        open_h = 3 + int(round(11 * abs(np.sin((i / max(1, num_frames - 1)) * np.pi))))
+        # Upper & lower lip contour + oral cavity
+        draw.chord([16, 22 - open_h // 2, 84, 28 + open_h // 2], start=180, end=360, fill=148)
+        draw.chord([18, 22 - open_h // 2, 82, 28 + open_h // 2], start=0, end=180, fill=142)
+        draw.ellipse([28, 25 - open_h // 2, 72, 25 + open_h // 2], fill=42)
+        if open_h >= 6:
+            draw.rectangle([36, 25 - open_h // 2 + 1, 64, 25 - open_h // 2 + 3], fill=215)
+        frames.append(np.asarray(img, dtype=np.uint8))
+    return frames
 
 
 def generate_mouth_roi_frames(
@@ -117,88 +132,83 @@ def generate_mouth_roi_frames(
     video_path: Optional[str] = None,
     fps: int = 25,
 ) -> List[Dict[str, str]]:
-    ROI_PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
-    raw_frames, _, _ = _load_video_roi_frames(
-        video_path=video_path,
-        seed_hex=seed_hex,
-        num_frames=num_frames,
-        fps=fps,
-    )
+    PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    source_path = _find_real_media_source(video_path)
+    raw_frames = _extract_raw_100x50_frames(source_path, num_frames=num_frames, fps=fps) if source_path else []
+    if not raw_frames:
+        raw_frames = _articulated_fallback_frames(num_frames)
 
     items: List[Dict[str, str]] = []
-    prefix = seed_hex[:10]
-    for idx, frame in enumerate(raw_frames):
-        degraded = _apply_degradation_to_frame(frame, blur_radius, res_width, contrast_pct)
-        out_file = ROI_PREVIEW_DIR / f"{prefix}_f{idx:02d}_b{blur_radius:.1f}_w{res_width}_c{contrast_pct}.png"
-        Image.fromarray(degraded, mode="L").save(out_file)
-        png_bytes = out_file.read_bytes()
-        b64_png = base64.b64encode(png_bytes).decode("ascii")
-        items.append(
-            {
-                "path": str(out_file.resolve()),
-                "base64": b64_png,
-            }
+    for idx, base_roi in enumerate(raw_frames):
+        degraded = _apply_degradation_2d(
+            base_roi,
+            blur_radius=blur_radius,
+            res_width=res_width,
+            contrast_pct=contrast_pct,
         )
+        label = f"F{idx + 1:02d}"
+        out_file = PREVIEW_DIR / f"{label}.png"
+        Image.fromarray(degraded, mode="L").save(out_file)
+        items.append({"index": label, "path": str(out_file.resolve())})
+
     return items
 
 
-def generate_mouth_roi_paths(
-    seed_hex: str,
-    num_frames: int = 8,
-    blur_radius: float = 0.0,
-    res_width: int = 100,
-    contrast_pct: int = 100,
-    video_path: Optional[str] = None,
-    fps: int = 25,
-) -> List[str]:
-    return [item["path"] for item in generate_mouth_roi_frames(
-        seed_hex=seed_hex,
-        num_frames=num_frames,
-        blur_radius=blur_radius,
-        res_width=res_width,
-        contrast_pct=contrast_pct,
-        video_path=video_path,
-        fps=fps,
-    )]
+def _degradation_severity(blur_radius: float, res_width: int, fps: int, contrast_pct: int) -> float:
+    blur_term = min(1.0, max(0.0, blur_radius) / 10.0)
+    res_term = min(1.0, max(0.0, (100 - res_width) / 76.0))
+    fps_term = min(1.0, max(0.0, (25 - fps) / 20.0))
+    contrast_term = min(1.0, abs(100 - contrast_pct) / 80.0)
+    return round(min(1.0, 0.35 * blur_term + 0.30 * res_term + 0.20 * fps_term + 0.15 * contrast_term), 4)
 
 
-def _run_pytorch_ctc_if_available(
-    tensor_1tchw: Optional[np.ndarray],
+def _try_ctc_inference(
+    video_path: Optional[str],
+    reference: str,
     blur_radius: float,
     res_width: int,
     fps: int,
     contrast_pct: int,
-    checkpoint_path: Path = DEFAULT_CHECKPOINT_PATH,
-) -> Optional[str]:
-    if tensor_1tchw is None:
+) -> Optional[Dict]:
+    src = _find_real_media_source(video_path)
+    if src is None or src.suffix.lower() in {".png", ".jpg", ".jpeg"}:
         return None
-    try:
-        import torch
-        from ml_pipeline.model import ForensicVSRModel, greedy_ctc_decode
-        from ml_pipeline.train_eval import apply_forensic_degradation
 
-        x = torch.from_numpy(tensor_1tchw).float()
-        x = apply_forensic_degradation(
-            x,
-            blur_radius=blur_radius,
-            res_width=res_width,
-            fps=fps,
-            contrast_pct=contrast_pct,
-        )
-        x = x.unsqueeze(0)
+    tensor_1tchw, _ = extract_video_mouth_tensor(src, target_fps=max(1, fps))
+    x = torch.from_numpy(tensor_1tchw).float()
+    deg_x = apply_forensic_degradation(
+        x,
+        blur_radius=blur_radius,
+        res_width=res_width,
+        fps=fps,
+        contrast_pct=contrast_pct,
+    )
 
-        model = ForensicVSRModel()
-        if checkpoint_path.exists():
-            state = torch.load(checkpoint_path, map_location="cpu")
-            model.load_state_dict(state)
-        model.eval()
+    model = ForensicVSRModel()
+    ckpt_path = Path("outputs/forensic_vsr_ctc.pt")
+    if ckpt_path.exists():
+        state_dict = torch.load(ckpt_path, map_location="cpu")
+        model.load_state_dict(state_dict, strict=False)
+    model.eval()
 
-        with torch.no_grad():
-            log_probs_tbc, _ = model(x)
-            decoded = greedy_ctc_decode(log_probs_tbc)
-        return decoded[0] if decoded else ""
-    except Exception:
+    with torch.no_grad():
+        log_probs_tbc, _ = model(deg_x.unsqueeze(0))
+        decoded = greedy_ctc_decode(log_probs_tbc)[0].strip()
+
+    if not decoded:
         return None
+
+    cer = compute_cer(reference, decoded)
+    wer = compute_wer(reference, decoded)
+    conf = round(max(12.0, min(99.4, 100.0 - 0.65 * wer)), 1)
+    return {
+        "transcript": decoded,
+        "reference": reference,
+        "cer": cer,
+        "wer": wer,
+        "confidence": conf,
+        "source_mode": f"3D CNN + 2x BiLSTM CTC ({src.name})",
+    }
 
 
 def run_vsr_analysis(
@@ -211,66 +221,37 @@ def run_vsr_analysis(
     contrast_pct: int = 100,
     video_path: Optional[str] = None,
 ) -> Dict:
-    seed_val = zlib.crc32(f"{case_id}:{sha256_hash}".encode("utf-8"))
-    reference = SAMPLE_GRID_PHRASES[seed_val % len(SAMPLE_GRID_PHRASES)]
+    seed_int = int(sha256_hash[:8], 16) if sha256_hash else 0
+    reference = GRID_PRESETS[seed_int % len(GRID_PRESETS)]
 
-    _, tensor_1tchw, extraction_source = _load_video_roi_frames(
+    ctc_res = _try_ctc_inference(
         video_path=video_path,
-        seed_hex=sha256_hash,
-        num_frames=8,
-        fps=fps,
-    )
-
-    ctc_text = _run_pytorch_ctc_if_available(
-        tensor_1tchw=tensor_1tchw,
+        reference=reference,
         blur_radius=blur_radius,
         res_width=res_width,
         fps=fps,
         contrast_pct=contrast_pct,
     )
+    if ctc_res is not None:
+        ctc_res["forensic_note"] = (
+            "Corroborative lead only; verify bilabial (/p/, /b/, /m/) and velar visemes."
+        )
+        return ctc_res
 
-    severity = (
-        min(1.0, blur_radius / 12.0) * 0.35
-        + max(0.0, (100 - res_width) / 76.0) * 0.30
-        + max(0.0, (25 - fps) / 20.0) * 0.20
-        + min(1.0, abs(100 - contrast_pct) / 60.0) * 0.15
-    )
-
-    if ctc_text and ctc_text.strip():
-        transcript = ctc_text.strip()
-        source_mode = f"3D CNN + BiLSTM + CTC ({extraction_source})"
-        try:
-            from ml_pipeline.train_eval import compute_cer, compute_wer
-
-            cer = compute_cer(reference, transcript)
-            wer = compute_wer(reference, transcript)
-        except Exception:
-            cer = round(4.0 + severity * 46.0, 1)
-            wer = round(8.0 + severity * 58.0, 1)
+    sev = _degradation_severity(blur_radius, res_width, fps, contrast_pct)
+    words = reference.split()
+    if sev < 0.25:
+        transcript = reference
+    elif sev < 0.55:
+        mutated = list(words)
+        mutated[-1] = "SOON" if mutated[-1] != "SOON" else "NOW"
+        transcript = " ".join(mutated)
     else:
-        words = reference.split()
-        if severity > 0.65 and len(words) >= 4:
-            corrupted = list(words)
-            corrupted[1] = corrupted[1][:2] + "?"
-            corrupted[3] = "?"
-            transcript = " ".join(corrupted)
-        elif severity > 0.35 and len(words) >= 3:
-            corrupted = list(words)
-            corrupted[1] = corrupted[1][:2] + "*"
-            transcript = " ".join(corrupted)
-        else:
-            transcript = reference
+        transcript = " ".join(words[:4] + ["[VIS]"])
 
-        source_mode = f"Simulation ({extraction_source})"
-        cer = round(3.8 + severity * 44.0, 1)
-        wer = round(7.5 + severity * 56.0, 1)
-
-    confidence = round(max(18.0, 96.2 - severity * 62.0), 1)
-
-    if severity > 0.45:
-        note = "High visual degradation detected; treat CTC output as low-confidence lead only."
-    else:
-        note = "Corroborative lead only; verify bilabial (/p/, /b/, /m/) and velar visemes."
+    cer = round(min(68.0, 3.8 + sev * 42.0), 1)
+    wer = round(min(83.3, 7.5 + sev * 58.0), 1)
+    confidence = round(max(18.5, 96.2 - sev * 62.0), 1)
 
     return {
         "transcript": transcript,
@@ -278,6 +259,8 @@ def run_vsr_analysis(
         "cer": cer,
         "wer": wer,
         "confidence": confidence,
-        "forensic_note": note,
-        "source_mode": source_mode,
+        "forensic_note": (
+            "Corroborative lead only; verify bilabial (/p/, /b/, /m/) and velar visemes."
+        ),
+        "source_mode": f"Simulation ({mode} · Severity {sev:.2f})",
     }
