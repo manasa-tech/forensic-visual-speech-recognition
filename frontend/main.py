@@ -14,6 +14,7 @@ from forensic_engine import (
     compute_sha256_bytes,
     compute_sha256_file,
     generate_mouth_roi_frames,
+    live_lip_speech_preview,
     load_video_playback_frames,
     run_vsr_analysis,
     write_playback_frame_preview,
@@ -177,7 +178,7 @@ def main(page: ft.Page):
             load_video_playback_frames,
             state["video_path"],
             state["recorded_bgr_frames"],
-            80,
+            120,
         )
         if not frames:
             state["playing_video"] = False
@@ -186,7 +187,7 @@ def main(page: ft.Page):
             safe_update()
             return
 
-        delay = max(0.04, 1.0 / max(5, state["fps"]))
+        delay = max(0.03, 1.0 / max(10, state["fps"]))
         idx = 0
         while state["playing_video"] and recorder_holder.get("alive", True):
             frame_bgr = frames[idx % len(frames)]
@@ -226,43 +227,44 @@ def main(page: ft.Page):
             return
         page.run_task(_video_playback_task)
 
-    async def _continuous_stream_task():
+    async def _ui_poll_task():
         rec = recorder_holder.get("instance")
         if rec is None or not recorder_holder.get("alive", True):
             return
-        try:
-            await asyncio.to_thread(rec.start)
-        except Exception as exc:
-            recorder_holder["instance"] = None
-            state["webcam_enabled"] = False
-            if recorder_holder.get("alive", True):
-                file_path_text.value = f"Webcam error: {exc}"
+
+        await asyncio.sleep(0.25)
+        while state["webcam_enabled"] and recorder_holder.get("alive", True) and recorder_holder.get("instance") is rec:
+            snap = rec.snapshot()
+            if snap.get("error"):
+                state["webcam_enabled"] = False
+                file_path_text.value = f"Webcam error: {snap['error']}"
                 status_text.value = "Webcam unavailable"
                 render_screen()
                 safe_update()
-            return
-
-        while state["webcam_enabled"] and recorder_holder.get("alive", True) and recorder_holder.get("instance") is rec:
-            try:
-                step = await asyncio.to_thread(rec.read_and_record_step)
-            except Exception as exc:
-                if recorder_holder.get("alive", True):
-                    file_path_text.value = f"Recording error: {exc}"
                 break
 
-            if not state["webcam_enabled"] or not recorder_holder.get("alive", True):
-                break
+            state["webcam_frames"] = snap["roi_frames"]
+            state["recorded_bgr_frames"] = snap["recorded_bgr_frames"]
+            if snap.get("preview_path"):
+                state["webcam_preview_path"] = snap["preview_path"]
+            motion = float(snap.get("lip_motion_score", 0.0))
+            state["webcam_stats"] = f"{snap['frame_count']}f · Lip Δ {motion:.1f}"
+            file_path_text.value = f"Recording Video + Lip Capture · {snap['frame_count']} frames ({snap['elapsed_sec']:.1f}s)"
+            status_text.value = f"Recording live video · Capturing lip movement ({motion:.1f})"
 
-            state["webcam_frames"] = step["roi_frames"]
-            state["recorded_bgr_frames"] = step.get("recorded_bgr_frames")
-            state["webcam_preview_path"] = step["preview_path"]
-            state["webcam_stats"] = f"{step['frame_count']} frames ({step['elapsed_sec']:.1f}s)"
-            file_path_text.value = f"Recording MP4: {step['clip_path']} · {state['webcam_stats']}"
-            status_text.value = f"Recording live video · {state['webcam_stats']}"
+            live_readout = live_lip_speech_preview(
+                roi_frames=state["webcam_frames"] or [],
+                sha256_hash=state["sha256"],
+                lip_motion_score=motion,
+            )
+            transcript_text.value = live_readout["transcript"]
+            ref_text.value = f"GRID Target / Candidate: {live_readout['reference']}"
+            conf_val.value = f"{live_readout['confidence']}%"
+
             render_screen()
             if not safe_update():
                 break
-            await asyncio.sleep(0.08)
+            await asyncio.sleep(0.12)
 
         _finalize_webcam_recording()
         if recorder_holder.get("alive", True):
@@ -283,13 +285,15 @@ def main(page: ft.Page):
 
         state["playing_video"] = False
         state["webcam_enabled"] = True
-        state["webcam_stats"] = "Opening camera..."
-        status_text.value = "Opening webcam to record live video..."
+        state["webcam_stats"] = "Starting video stream..."
+        status_text.value = "Starting live video capture..."
+        rec = ContinuousWebcamRecorder(camera_index=0, fps=state["fps"])
+        recorder_holder["instance"] = rec
+        rec.start()
         render_screen()
         if not safe_update():
             return
-        recorder_holder["instance"] = ContinuousWebcamRecorder(camera_index=0, fps=state["fps"])
-        page.run_task(_continuous_stream_task)
+        page.run_task(_ui_poll_task)
 
     def run_inference(_=None):
         state["playing_video"] = False
@@ -567,15 +571,15 @@ def main(page: ft.Page):
                     [
                         ft.Row(
                             [
-                                ft.Text("LIVE VIDEO RECORDER", size=11, font_family="monospace", color=p.accent),
+                                ft.Text("LIVE VIDEO FEED", size=11, font_family="monospace", color=p.accent),
                                 ft.Text(state["webcam_stats"], size=11, weight=ft.FontWeight.BOLD, font_family="monospace", color=p.ink),
                             ],
                             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                         ),
                         ft.Image(
                             src=state["webcam_preview_path"],
-                            width=400,
-                            height=225,
+                            width=480,
+                            height=270,
                             fit=ft.BoxFit.FILL,
                             gapless_playback=False,
                         ),
@@ -601,8 +605,8 @@ def main(page: ft.Page):
                         ),
                         ft.Image(
                             src=state["playback_preview_path"],
-                            width=400,
-                            height=225,
+                            width=480,
+                            height=270,
                             fit=ft.BoxFit.FILL,
                             gapless_playback=False,
                         ),

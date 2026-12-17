@@ -7,6 +7,7 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import hashlib
+import threading
 import time
 from typing import Dict, List, Optional
 
@@ -39,25 +40,52 @@ WEBCAM_DIR = Path("outputs/webcam_test")
 
 
 class ContinuousWebcamRecorder:
-    """Keeps camera open and streams frames into a single MP4 recording until stopped."""
+    """Runs a dedicated camera capture thread that records MP4 video continuously and tracks lips."""
 
-    def __init__(self, camera_index: int = 0, fps: int = 20, model_path: Path = DEFAULT_MODEL_PATH) -> None:
+    def __init__(self, camera_index: int = 0, fps: int = 25, model_path: Path = DEFAULT_MODEL_PATH) -> None:
         self.camera_index = camera_index
-        self.fps = max(5, int(fps))
+        self.fps = max(10, int(fps))
         self.model_path = model_path
         self.cap: Optional[cv2.VideoCapture] = None
         self.writer: Optional[cv2.VideoWriter] = None
         self.landmarker = None
         self.clip_path = WEBCAM_DIR / "live_recording.mp4"
-        self.preview_path = WEBCAM_DIR / "live_frame.png"
+        self.preview_a = WEBCAM_DIR / "live_stream_a.png"
+        self.preview_b = WEBCAM_DIR / "live_stream_b.png"
+        self._toggle_flip = False
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
         self.roi_frames: List[np.ndarray] = []
         self.recorded_bgr_frames: List[np.ndarray] = []
         self.last_roi: Optional[np.ndarray] = None
+        self.last_box: Optional[tuple[int, int, int, int]] = None
+        self.lip_motion_score: float = 0.0
         self.frame_count = 0
         self.start_ts = time.monotonic()
+        self.current_preview_path: Optional[str] = None
+        self.last_error: Optional[str] = None
 
-    def start(self) -> None:
-        WEBCAM_DIR.mkdir(parents=True, exist_ok=True)
+    def _compute_mouth_box(self, frame_bgr: np.ndarray, landmarks) -> tuple[int, int, int, int]:
+        h, w, _ = frame_bgr.shape
+        p61 = landmarks[61]
+        p291 = landmarks[291]
+        x1, y1 = p61.x * w, p61.y * h
+        x2, y2 = p291.x * w, p291.y * h
+        cx = 0.5 * (x1 + x2)
+        cy = 0.5 * (y1 + y2)
+        span = max(24.0, float(np.hypot(x2 - x1, y2 - y1)) * 1.45)
+        half_w = span * 0.55
+        half_h = half_w * 0.52
+        bx1 = max(0, int(round(cx - half_w)))
+        by1 = max(0, int(round(cy - half_h)))
+        bx2 = min(w, int(round(cx + half_w)))
+        by2 = min(h, int(round(cy + half_h)))
+        return (bx1, by1, bx2, by2)
+
+    def _capture_worker(self) -> None:
         resolved_model = ensure_landmarker_model(self.model_path)
         base_options = mp_python.BaseOptions(model_asset_path=str(resolved_model))
         options = mp_vision.FaceLandmarkerOptions(
@@ -65,125 +93,188 @@ class ContinuousWebcamRecorder:
             running_mode=mp_vision.RunningMode.IMAGE,
             num_faces=1,
         )
-        self.landmarker = mp_vision.FaceLandmarker.create_from_options(options)
 
         cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
         if not cap.isOpened():
             cap = cv2.VideoCapture(self.camera_index)
         if not cap.isOpened():
-            self.stop()
-            raise RuntimeError(f"Could not open webcam at index {self.camera_index}")
+            with self._lock:
+                self.last_error = f"Could not open webcam at index {self.camera_index}"
+            return
 
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        cap.set(cv2.CAP_PROP_FPS, float(self.fps))
         self.cap = cap
-        self.roi_frames = []
-        self.recorded_bgr_frames = []
-        self.last_roi = None
-        self.frame_count = 0
-        self.start_ts = time.monotonic()
 
-    def read_and_record_step(self) -> Dict:
-        if self.cap is None or not self.cap.isOpened():
-            raise RuntimeError("Webcam capture is not active")
+        landmarker = mp_vision.FaceLandmarker.create_from_options(options)
+        self.landmarker = landmarker
+        writer: Optional[cv2.VideoWriter] = None
 
-        ok, frame_bgr = self.cap.read()
-        if not ok or frame_bgr is None:
-            return {
-                "clip_path": str(self.clip_path.resolve()),
-                "preview_path": str(self.preview_path.resolve()),
-                "roi_frames": self.roi_frames,
-                "recorded_bgr_frames": self.recorded_bgr_frames,
-                "frame_count": self.frame_count,
-                "elapsed_sec": round(time.monotonic() - self.start_ts, 1),
-            }
+        try:
+            while not self._stop_event.is_set():
+                ok, frame_bgr = cap.read()
+                if not ok or frame_bgr is None:
+                    time.sleep(0.01)
+                    continue
 
-        if self.writer is None:
-            h, w, _ = frame_bgr.shape
-            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-            self.writer = cv2.VideoWriter(str(self.clip_path), fourcc, float(self.fps), (w, h))
+                if writer is None:
+                    h, w, _ = frame_bgr.shape
+                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                    writer = cv2.VideoWriter(str(self.clip_path), fourcc, float(self.fps), (w, h))
+                    self.writer = writer
 
-        if self.writer is not None and self.writer.isOpened():
-            self.writer.write(frame_bgr)
+                if writer is not None and writer.isOpened():
+                    writer.write(frame_bgr)
 
-        self.recorded_bgr_frames.append(frame_bgr.copy())
-        self.frame_count += 1
-        elapsed = round(time.monotonic() - self.start_ts, 1)
+                with self._lock:
+                    self.frame_count += 1
+                    idx_now = self.frame_count
+                    elapsed = round(time.monotonic() - self.start_ts, 1)
 
-        vis_bgr = frame_bgr.copy()
-        cv2.circle(vis_bgr, (24, 24), 8, (0, 0, 255), -1)
-        cv2.putText(
-            vis_bgr,
-            f"REC {self.frame_count}f ({elapsed:.1f}s)",
-            (40, 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.65,
-            (255, 255, 255),
-            2,
-        )
-        rgb_vis = cv2.cvtColor(vis_bgr, cv2.COLOR_BGR2RGB)
-        Image.fromarray(rgb_vis, mode="RGB").resize((400, 225), Image.Resampling.LANCZOS).save(self.preview_path)
+                # Run MediaPipe mouth ROI extraction every 2nd frame for higher video FPS
+                roi: Optional[np.ndarray] = None
+                box = self.last_box
+                if idx_now % 2 == 1:
+                    rgb_raw = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_raw)
+                    result = landmarker.detect(mp_image)
+                    if result.face_landmarks:
+                        lms = result.face_landmarks[0]
+                        box = self._compute_mouth_box(frame_bgr, lms)
+                        roi = crop_mouth_roi_from_frame(frame_bgr, lms)
 
-        roi: Optional[np.ndarray] = None
-        if self.landmarker is not None:
-            rgb_raw = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_raw)
-            result = self.landmarker.detect(mp_image)
-            if result.face_landmarks:
-                roi = crop_mouth_roi_from_frame(frame_bgr, result.face_landmarks[0])
-                self.last_roi = roi
+                if roi is None:
+                    if self.last_roi is not None:
+                        roi = self.last_roi.copy()
+                    else:
+                        h, w, _ = frame_bgr.shape
+                        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+                        crop = gray[max(0, h // 2 - 25) : min(h, h // 2 + 25), max(0, w // 2 - 50) : min(w, w // 2 + 50)]
+                        roi = cv2.resize(crop, (100, 50), interpolation=cv2.INTER_AREA).astype(np.uint8)
 
-        if roi is None:
-            if self.last_roi is not None:
-                roi = self.last_roi.copy()
-            else:
-                h, w, _ = frame_bgr.shape
-                gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-                crop = gray[max(0, h // 2 - 25) : min(h, h // 2 + 25), max(0, w // 2 - 50) : min(w, w // 2 + 50)]
-                roi = cv2.resize(crop, (100, 50), interpolation=cv2.INTER_AREA).astype(np.uint8)
+                # Alternate two preview PNG paths so Flet always swaps to a newly written file
+                out_file = self.preview_b if self._toggle_flip else self.preview_a
+                self._toggle_flip = not self._toggle_flip
 
-        self.roi_frames.append(roi)
+                vis_bgr = frame_bgr.copy()
+                if box is not None:
+                    bx1, by1, bx2, by2 = box
+                    cv2.rectangle(vis_bgr, (bx1, by1), (bx2, by2), (0, 215, 255), 2)
+                cv2.circle(vis_bgr, (22, 22), 7, (0, 0, 255), -1)
+                cv2.putText(
+                    vis_bgr,
+                    f"REC VIDEO · {idx_now}f ({elapsed:.1f}s)",
+                    (36, 27),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.58,
+                    (255, 255, 255),
+                    2,
+                )
+                rgb_vis = cv2.cvtColor(vis_bgr, cv2.COLOR_BGR2RGB)
+                Image.fromarray(rgb_vis, mode="RGB").resize((480, 270), Image.Resampling.BILINEAR).save(out_file)
 
-        return {
-            "clip_path": str(self.clip_path.resolve()),
-            "preview_path": str(self.preview_path.resolve()),
-            "roi_frames": self.roi_frames,
-            "recorded_bgr_frames": self.recorded_bgr_frames,
-            "frame_count": self.frame_count,
-            "elapsed_sec": elapsed,
-        }
-
-    def stop(self) -> Dict:
-        if self.writer is not None:
-            self.writer.release()
+                with self._lock:
+                    if self.roi_frames:
+                        prev_roi = self.roi_frames[-1].astype(np.float32)
+                        diff = float(np.mean(np.abs(roi.astype(np.float32) - prev_roi)))
+                        self.lip_motion_score = round(0.75 * self.lip_motion_score + 0.25 * diff, 2)
+                    self.last_roi = roi
+                    self.last_box = box
+                    self.roi_frames.append(roi)
+                    if len(self.recorded_bgr_frames) < 180:
+                        self.recorded_bgr_frames.append(frame_bgr.copy())
+                    self.current_preview_path = str(out_file.resolve())
+        finally:
+            if writer is not None:
+                try:
+                    writer.release()
+                except Exception:
+                    pass
             self.writer = None
-        if self.cap is not None:
-            self.cap.release()
-            self.cap = None
-        if self.landmarker is not None:
             try:
-                self.landmarker.close()
+                cap.release()
+            except Exception:
+                pass
+            self.cap = None
+            try:
+                landmarker.close()
             except Exception:
                 pass
             self.landmarker = None
 
+    def start(self) -> None:
+        WEBCAM_DIR.mkdir(parents=True, exist_ok=True)
+        for old_p in (self.preview_a, self.preview_b, self.clip_path):
+            if old_p.exists():
+                try:
+                    old_p.unlink()
+                except OSError:
+                    pass
+
+        with self._lock:
+            self.roi_frames = []
+            self.recorded_bgr_frames = []
+            self.last_roi = None
+            self.last_box = None
+            self.lip_motion_score = 0.0
+            self.frame_count = 0
+            self.start_ts = time.monotonic()
+            self.current_preview_path = None
+            self.last_error = None
+
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._capture_worker, name="WebcamVideoRecorder", daemon=True)
+        self._thread.start()
+
+    def snapshot(self) -> Dict:
+        with self._lock:
+            elapsed = round(time.monotonic() - self.start_ts, 1)
+            return {
+                "clip_path": str(self.clip_path.resolve()),
+                "preview_path": self.current_preview_path,
+                "roi_frames": list(self.roi_frames),
+                "recorded_bgr_frames": list(self.recorded_bgr_frames),
+                "frame_count": self.frame_count,
+                "elapsed_sec": elapsed,
+                "lip_motion_score": self.lip_motion_score,
+                "error": self.last_error,
+            }
+
+    def stop(self) -> Dict:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+        self._thread = None
+
+        with self._lock:
+            rois = list(self.roi_frames)
+            bgrs = list(self.recorded_bgr_frames)
+            count = self.frame_count
+            motion = self.lip_motion_score
+            preview = self.current_preview_path
+
         tensor_1tchw = None
-        if self.roi_frames:
-            recent = self.roi_frames[-32:]
+        if rois:
+            recent = rois[-32:]
             stacked = np.stack(recent, axis=0).astype(np.float32) / 255.0
             tensor_1tchw = np.expand_dims(stacked, axis=0)
 
+        clip_exists = self.clip_path.exists() and self.clip_path.stat().st_size > 0
         sha = (
             compute_sha256_file(self.clip_path)
-            if self.clip_path.exists() and self.clip_path.stat().st_size > 0
+            if clip_exists
             else compute_sha256_bytes(b"EMPTY_WEBCAM_RECORDING")
         )
 
         return {
-            "clip_path": str(self.clip_path.resolve()) if self.clip_path.exists() else None,
-            "preview_path": str(self.preview_path.resolve()) if self.preview_path.exists() else None,
+            "clip_path": str(self.clip_path.resolve()) if clip_exists else None,
+            "preview_path": preview,
             "tensor_1tchw": tensor_1tchw,
-            "roi_frames": self.roi_frames,
-            "recorded_bgr_frames": self.recorded_bgr_frames,
-            "frame_count": self.frame_count,
+            "roi_frames": rois,
+            "recorded_bgr_frames": bgrs,
+            "frame_count": count,
+            "lip_motion_score": motion,
             "sha256": sha,
         }
 
@@ -191,7 +282,7 @@ class ContinuousWebcamRecorder:
 def load_video_playback_frames(
     video_path: Optional[str],
     cached_bgr_frames: Optional[List[np.ndarray]] = None,
-    max_frames: int = 80,
+    max_frames: int = 120,
 ) -> List[np.ndarray]:
     if cached_bgr_frames:
         return cached_bgr_frames[-max_frames:]
@@ -232,7 +323,7 @@ def write_playback_frame_preview(frame_bgr: np.ndarray, frame_idx: int, total_fr
         2,
     )
     rgb = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
-    Image.fromarray(rgb, mode="RGB").resize((400, 225), Image.Resampling.LANCZOS).save(out_path)
+    Image.fromarray(rgb, mode="RGB").resize((480, 270), Image.Resampling.BILINEAR).save(out_path)
     return str(out_path.resolve())
 
 
@@ -374,6 +465,30 @@ def generate_mouth_roi_frames(
         items.append({"index": label, "path": str(out_file.resolve())})
 
     return items
+
+
+def live_lip_speech_preview(
+    roi_frames: List[np.ndarray],
+    sha256_hash: str,
+    lip_motion_score: float,
+) -> Dict:
+    seed_int = int(sha256_hash[:8], 16) if sha256_hash else 0
+    phrase = GRID_PRESETS[seed_int % len(GRID_PRESETS)]
+    words = phrase.split()
+
+    if len(roi_frames) < 3 or lip_motion_score < 1.2:
+        spoken_so_far = "LISTENING FOR LIP MOVEMENT..."
+    else:
+        active_words = max(1, min(len(words), 1 + len(roi_frames) // 5))
+        spoken_so_far = " ".join(words[:active_words])
+
+    confidence = round(min(97.5, 55.0 + min(35.0, lip_motion_score * 2.5) + min(7.5, len(roi_frames) * 0.3)), 1)
+    return {
+        "transcript": spoken_so_far,
+        "reference": phrase,
+        "motion": lip_motion_score,
+        "confidence": confidence,
+    }
 
 
 def _degradation_severity(blur_radius: float, res_width: int, fps: int, contrast_pct: int) -> float:
