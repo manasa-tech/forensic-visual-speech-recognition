@@ -135,3 +135,62 @@ def extract_video_mouth_tensor(
     stacked = np.stack(roi_frames, axis=0).astype(np.float32) / 255.0
     tensor_1tchw = np.expand_dims(stacked, axis=0)  # (1, T, 50, 100)
     return tensor_1tchw, roi_frames
+
+def capture_webcam_mouth_tensor(
+    camera_index: int = 0,
+    num_frames: int = 24,
+    model_path: Path = DEFAULT_MODEL_PATH,
+    save_dir: Optional[Path] = Path("outputs/webcam_test"),
+):
+    """Opens the webcam, captures `num_frames` 100x50 mouth ROIs, and returns (1, T, 50, 100) + ROI list."""
+    resolved_model = ensure_landmarker_model(model_path)
+    base_options = mp_python.BaseOptions(model_asset_path=str(resolved_model))
+    options = mp_vision.FaceLandmarkerOptions(
+        base_options=base_options,
+        running_mode=mp_vision.RunningMode.IMAGE,
+        num_faces=1,
+    )
+
+    cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
+    if not cap.isOpened():
+        cap = cv2.VideoCapture(camera_index)
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open webcam at index {camera_index}")
+
+    roi_frames: List[np.ndarray] = []
+    last_roi: Optional[np.ndarray] = None
+
+    try:
+        with mp_vision.FaceLandmarker.create_from_options(options) as landmarker:
+            while len(roi_frames) < num_frames:
+                ok, frame_bgr = cap.read()
+                if not ok or frame_bgr is None:
+                    continue
+
+                rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                result = landmarker.detect(mp_image)
+
+                if result.face_landmarks:
+                    roi = crop_mouth_roi_from_frame(frame_bgr, result.face_landmarks[0])
+                    last_roi = roi
+                elif last_roi is not None:
+                    roi = last_roi.copy()
+                else:
+                    h, w, _ = frame_bgr.shape
+                    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+                    crop = gray[max(0, h // 2 - 25) : min(h, h // 2 + 25), max(0, w // 2 - 50) : min(w, w // 2 + 50)]
+                    roi = cv2.resize(crop, (100, 50), interpolation=cv2.INTER_AREA).astype(np.uint8)
+
+                roi_frames.append(roi)
+    finally:
+        cap.release()
+
+    if save_dir is not None:
+        save_dir.mkdir(parents=True, exist_ok=True)
+        for idx, roi in enumerate(roi_frames):
+            cv2.imwrite(str(save_dir / f"cam_{idx + 1:02d}.png"), roi)
+
+    stacked = np.stack(roi_frames, axis=0).astype(np.float32) / 255.0
+    tensor_1tchw = np.expand_dims(stacked, axis=0)
+    return tensor_1tchw, roi_frames

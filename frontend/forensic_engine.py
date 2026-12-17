@@ -15,7 +15,10 @@ from PIL import Image, ImageDraw
 import torch
 
 from ml_pipeline.model import ForensicVSRModel, greedy_ctc_decode
-from ml_pipeline.roi_extractor import extract_video_mouth_tensor
+from ml_pipeline.roi_extractor import (
+    capture_webcam_mouth_tensor,
+    extract_video_mouth_tensor,
+)
 from ml_pipeline.train_eval import apply_forensic_degradation, compute_cer, compute_wer
 
 GRID_PRESETS = [
@@ -26,6 +29,7 @@ GRID_PRESETS = [
 ]
 
 PREVIEW_DIR = Path("outputs/roi_preview")
+WEBCAM_DIR = Path("outputs/webcam_test")
 
 
 def compute_sha256_bytes(data: bytes) -> str:
@@ -113,7 +117,6 @@ def _articulated_fallback_frames(num_frames: int) -> List[np.ndarray]:
         img = Image.new("L", (100, 50), color=115)
         draw = ImageDraw.Draw(img)
         open_h = 3 + int(round(11 * abs(np.sin((i / max(1, num_frames - 1)) * np.pi))))
-        # Upper & lower lip contour + oral cavity
         draw.chord([16, 22 - open_h // 2, 84, 28 + open_h // 2], start=180, end=360, fill=148)
         draw.chord([18, 22 - open_h // 2, 82, 28 + open_h // 2], start=0, end=180, fill=142)
         draw.ellipse([28, 25 - open_h // 2, 72, 25 + open_h // 2], fill=42)
@@ -121,6 +124,42 @@ def _articulated_fallback_frames(num_frames: int) -> List[np.ndarray]:
             draw.rectangle([36, 25 - open_h // 2 + 1, 64, 25 - open_h // 2 + 3], fill=215)
         frames.append(np.asarray(img, dtype=np.uint8))
     return frames
+
+
+def capture_live_webcam_session(
+    num_frames: int = 16,
+    camera_index: int = 0,
+) -> Dict:
+    """Captures mouth ROI frames from the live webcam and saves a montage preview PNG."""
+    WEBCAM_DIR.mkdir(parents=True, exist_ok=True)
+    tensor_1tchw, roi_frames = capture_webcam_mouth_tensor(
+        camera_index=camera_index,
+        num_frames=num_frames,
+        save_dir=WEBCAM_DIR,
+    )
+
+    # Build a clean 4-column contact sheet preview for the UI camera monitor
+    cols = 4
+    rows = max(1, (len(roi_frames) + cols - 1) // cols)
+    sheet = Image.new("L", (cols * 100, rows * 50), color=24)
+    for idx, roi in enumerate(roi_frames[: cols * rows]):
+        r = idx // cols
+        c = idx % cols
+        tile = Image.fromarray(cv2.resize(roi, (100, 50), interpolation=cv2.INTER_AREA), mode="L")
+        sheet.paste(tile, (c * 100, r * 50))
+
+    preview_path = WEBCAM_DIR / "cam_preview.png"
+    sheet.save(preview_path)
+
+    raw_bytes = tensor_1tchw.tobytes()
+    sha = compute_sha256_bytes(raw_bytes)
+    return {
+        "tensor_1tchw": tensor_1tchw,
+        "roi_frames": roi_frames,
+        "preview_path": str(preview_path.resolve()),
+        "sha256": sha,
+        "frame_count": len(roi_frames),
+    }
 
 
 def generate_mouth_roi_frames(
@@ -131,12 +170,27 @@ def generate_mouth_roi_frames(
     contrast_pct: int = 100,
     video_path: Optional[str] = None,
     fps: int = 25,
+    webcam_frames: Optional[List[np.ndarray]] = None,
 ) -> List[Dict[str, str]]:
     PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
-    source_path = _find_real_media_source(video_path)
-    raw_frames = _extract_raw_100x50_frames(source_path, num_frames=num_frames, fps=fps) if source_path else []
-    if not raw_frames:
-        raw_frames = _articulated_fallback_frames(num_frames)
+
+    if webcam_frames:
+        if len(webcam_frames) <= num_frames:
+            raw_frames = [
+                cv2.resize(f, (100, 50), interpolation=cv2.INTER_AREA).astype(np.uint8)
+                for f in webcam_frames
+            ]
+        else:
+            idxs = np.linspace(0, len(webcam_frames) - 1, num_frames, dtype=int)
+            raw_frames = [
+                cv2.resize(webcam_frames[int(i)], (100, 50), interpolation=cv2.INTER_AREA).astype(np.uint8)
+                for i in idxs
+            ]
+    else:
+        source_path = _find_real_media_source(video_path)
+        raw_frames = _extract_raw_100x50_frames(source_path, num_frames=num_frames, fps=fps) if source_path else []
+        if not raw_frames:
+            raw_frames = _articulated_fallback_frames(num_frames)
 
     items: List[Dict[str, str]] = []
     for idx, base_roi in enumerate(raw_frames):
@@ -162,19 +216,15 @@ def _degradation_severity(blur_radius: float, res_width: int, fps: int, contrast
     return round(min(1.0, 0.35 * blur_term + 0.30 * res_term + 0.20 * fps_term + 0.15 * contrast_term), 4)
 
 
-def _try_ctc_inference(
-    video_path: Optional[str],
+def _run_model_on_tensor(
+    tensor_1tchw: np.ndarray,
     reference: str,
+    source_label: str,
     blur_radius: float,
     res_width: int,
     fps: int,
     contrast_pct: int,
 ) -> Optional[Dict]:
-    src = _find_real_media_source(video_path)
-    if src is None or src.suffix.lower() in {".png", ".jpg", ".jpeg"}:
-        return None
-
-    tensor_1tchw, _ = extract_video_mouth_tensor(src, target_fps=max(1, fps))
     x = torch.from_numpy(tensor_1tchw).float()
     deg_x = apply_forensic_degradation(
         x,
@@ -207,8 +257,44 @@ def _try_ctc_inference(
         "cer": cer,
         "wer": wer,
         "confidence": conf,
-        "source_mode": f"3D CNN + 2x BiLSTM CTC ({src.name})",
+        "source_mode": f"3D CNN + 2x BiLSTM CTC ({source_label})",
     }
+
+
+def _try_ctc_inference(
+    video_path: Optional[str],
+    reference: str,
+    blur_radius: float,
+    res_width: int,
+    fps: int,
+    contrast_pct: int,
+    webcam_tensor: Optional[np.ndarray] = None,
+) -> Optional[Dict]:
+    if webcam_tensor is not None:
+        return _run_model_on_tensor(
+            tensor_1tchw=webcam_tensor,
+            reference=reference,
+            source_label="Live Webcam",
+            blur_radius=blur_radius,
+            res_width=res_width,
+            fps=fps,
+            contrast_pct=contrast_pct,
+        )
+
+    src = _find_real_media_source(video_path)
+    if src is None or src.suffix.lower() in {".png", ".jpg", ".jpeg"}:
+        return None
+
+    tensor_1tchw, _ = extract_video_mouth_tensor(src, target_fps=max(1, fps))
+    return _run_model_on_tensor(
+        tensor_1tchw=tensor_1tchw,
+        reference=reference,
+        source_label=src.name,
+        blur_radius=blur_radius,
+        res_width=res_width,
+        fps=fps,
+        contrast_pct=contrast_pct,
+    )
 
 
 def run_vsr_analysis(
@@ -220,6 +306,7 @@ def run_vsr_analysis(
     fps: int = 25,
     contrast_pct: int = 100,
     video_path: Optional[str] = None,
+    webcam_tensor: Optional[np.ndarray] = None,
 ) -> Dict:
     seed_int = int(sha256_hash[:8], 16) if sha256_hash else 0
     reference = GRID_PRESETS[seed_int % len(GRID_PRESETS)]
@@ -231,6 +318,7 @@ def run_vsr_analysis(
         res_width=res_width,
         fps=fps,
         contrast_pct=contrast_pct,
+        webcam_tensor=webcam_tensor,
     )
     if ctc_res is not None:
         ctc_res["forensic_note"] = (
@@ -253,6 +341,7 @@ def run_vsr_analysis(
     wer = round(min(83.3, 7.5 + sev * 58.0), 1)
     confidence = round(max(18.5, 96.2 - sev * 62.0), 1)
 
+    prefix = "Live Webcam · " if webcam_tensor is not None else ""
     return {
         "transcript": transcript,
         "reference": reference,
@@ -262,5 +351,5 @@ def run_vsr_analysis(
         "forensic_note": (
             "Corroborative lead only; verify bilabial (/p/, /b/, /m/) and velar visemes."
         ),
-        "source_mode": f"Simulation ({mode} · Severity {sev:.2f})",
+        "source_mode": f"{prefix}Simulation ({mode} · Severity {sev:.2f})",
     }

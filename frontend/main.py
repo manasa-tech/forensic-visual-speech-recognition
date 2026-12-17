@@ -9,6 +9,7 @@ from components import (
 )
 from exporter import save_forensic_report
 from forensic_engine import (
+    capture_live_webcam_session,
     compute_sha256_bytes,
     compute_sha256_file,
     generate_mouth_roi_frames,
@@ -26,6 +27,7 @@ def _make_roi_image(item: dict) -> ft.Image:
         gapless_playback=True,
     )
 
+
 def main(page: ft.Page):
     page.title = "Forensic VSR — Archival Visual Speech Workbench"
     page.padding = 20
@@ -38,6 +40,10 @@ def main(page: ft.Page):
         "sha256": compute_sha256_bytes(b"GRID_SPEAKER_S04_SILENT_SAMPLE"),
         "mode": "CCTV",
         "video_path": None,
+        "webcam_enabled": False,
+        "webcam_tensor": None,
+        "webcam_frames": None,
+        "webcam_preview_path": None,
         "blur": 0.0,
         "res_width": 100,
         "fps": 25,
@@ -102,6 +108,7 @@ def main(page: ft.Page):
             contrast_pct=state["contrast"],
             video_path=state["video_path"],
             fps=state["fps"],
+            webcam_frames=state["webcam_frames"] if state["webcam_enabled"] else None,
         )
         roi_row.controls = [
             ft.Container(
@@ -121,8 +128,51 @@ def main(page: ft.Page):
             for idx, item in enumerate(frame_items)
         ]
 
+    def _capture_webcam_now() -> bool:
+        status_text.value = "Opening webcam & capturing mouth ROIs..."
+        page.update()
+        try:
+            session = capture_live_webcam_session(num_frames=16, camera_index=0)
+        except Exception as exc:
+            state["webcam_enabled"] = False
+            file_path_text.value = f"Webcam error: {exc}"
+            status_text.value = "Webcam unavailable · Using file/preset source"
+            page.update()
+            return False
+
+        state["webcam_enabled"] = True
+        state["webcam_tensor"] = session["tensor_1tchw"]
+        state["webcam_frames"] = session["roi_frames"]
+        state["webcam_preview_path"] = session["preview_path"]
+        state["sha256"] = session["sha256"]
+        file_path_text.value = f"Source: Live Webcam ({session['frame_count']} ROI frames captured)"
+        sha_text.value = f"SHA-256: {state['sha256'][:16]}...{state['sha256'][-12:]}"
+        return True
+
+    def on_toggle_webcam(_):
+        if state["webcam_enabled"]:
+            state["webcam_enabled"] = False
+            state["webcam_tensor"] = None
+            state["webcam_frames"] = None
+            file_path_text.value = (
+                f"Source: {state['video_path']}"
+                if state["video_path"]
+                else "Source: GRID Unseen Speaker Preset (S04)"
+            )
+            status_text.value = "Webcam stopped"
+            render_screen()
+            page.update()
+            return
+
+        if _capture_webcam_now():
+            run_inference()
+
     def run_inference(_=None):
         state["case_id"] = case_input.value.strip() or "F-2026-UNLABELED"
+        if state["webcam_enabled"]:
+            if not _capture_webcam_now():
+                return
+
         res = run_vsr_analysis(
             case_id=state["case_id"],
             sha256_hash=state["sha256"],
@@ -132,6 +182,7 @@ def main(page: ft.Page):
             fps=state["fps"],
             contrast_pct=state["contrast"],
             video_path=state["video_path"],
+            webcam_tensor=state["webcam_tensor"] if state["webcam_enabled"] else None,
         )
         transcript_text.value = res["transcript"]
         ref_text.value = f"GRID Reference: {res['reference']}"
@@ -140,7 +191,10 @@ def main(page: ft.Page):
         conf_val.value = f"{res['confidence']}%"
         forensic_note_text.value = res["forensic_note"]
         status_text.value = f"Analyzed · {res['source_mode']}"
-        refresh_roi_strip()
+        if state["webcam_enabled"]:
+            render_screen()
+        else:
+            refresh_roi_strip()
         page.update()
 
     def on_blur_change(e):
@@ -176,6 +230,7 @@ def main(page: ft.Page):
         if files and len(files) > 0:
             picked = files[0]
             if picked.path:
+                state["webcam_enabled"] = False
                 state["video_path"] = picked.path
                 state["sha256"] = compute_sha256_file(picked.path)
                 file_path_text.value = f"Source: {picked.name}"
@@ -187,7 +242,7 @@ def main(page: ft.Page):
             {
                 "case_id": case_input.value.strip() or "F-2026-UNLABELED",
                 "sha256": state["sha256"],
-                "mode": state["mode"],
+                "mode": "WEBCAM" if state["webcam_enabled"] else state["mode"],
                 "degradations": {
                     "blur_px": state["blur"],
                     "width_px": state["res_width"],
@@ -324,7 +379,7 @@ def main(page: ft.Page):
                             p,
                             "01 · CHAIN OF CUSTODY",
                             "SHA-256 Evidence Hashing",
-                            "Fingerprints uploaded clips and logs case metadata, degradation parameters, and metrics to JSON reports.",
+                            "Fingerprints uploaded clips or live webcam captures and logs case metadata and metrics to JSON reports.",
                         )
                     ],
                     col={"sm": 12, "md": 4},
@@ -371,6 +426,35 @@ def main(page: ft.Page):
 
         return ft.Column([nav, hero, cards, disclaimer], spacing=18)
 
+    def _build_webcam_preview(p) -> Optional[ft.Container]:
+        if not state["webcam_enabled"] or not state["webcam_preview_path"]:
+            return None
+        return ft.Container(
+            padding=10,
+            bgcolor=p.inset,
+            border=ft.Border.all(1, p.accent),
+            border_radius=6,
+            content=ft.Column(
+                [
+                    ft.Row(
+                        [
+                            ft.Text("WEBCAM CAPTURE MONITOR (100×50 TILES)", size=11, font_family="monospace", color=p.accent),
+                            ft.Text("CAMERA ACTIVE", size=10, weight=ft.FontWeight.BOLD, font_family="monospace", color=p.ink),
+                        ],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    ),
+                    ft.Image(
+                        src=state["webcam_preview_path"],
+                        width=400,
+                        height=200,
+                        fit=ft.BoxFit.FILL,
+                        gapless_playback=True,
+                    ),
+                ],
+                spacing=6,
+            ),
+        )
+
     def _build_workbench_view(p) -> ft.Column:
         sha_text.color = p.accent
         status_text.color = p.muted
@@ -407,6 +491,8 @@ def main(page: ft.Page):
             on_res_change=on_res_change,
             on_fps_change=on_fps_change,
             on_contrast_change=on_contrast_change,
+            on_toggle_webcam=on_toggle_webcam,
+            webcam_preview=_build_webcam_preview(p),
         )
 
         right_panel = build_transcript_panel(
@@ -450,6 +536,3 @@ def main(page: ft.Page):
 
 if __name__ == "__main__":
     ft.run(main)
-
-
-
