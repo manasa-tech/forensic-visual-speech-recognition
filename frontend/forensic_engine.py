@@ -7,6 +7,7 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import hashlib
+import time
 from typing import Dict, List, Optional
 
 import cv2
@@ -16,8 +17,13 @@ import torch
 
 from ml_pipeline.model import ForensicVSRModel, greedy_ctc_decode
 from ml_pipeline.roi_extractor import (
-    capture_webcam_mouth_tensor,
+    DEFAULT_MODEL_PATH,
+    crop_mouth_roi_from_frame,
+    ensure_landmarker_model,
     extract_video_mouth_tensor,
+    mp,
+    mp_python,
+    mp_vision,
 )
 from ml_pipeline.train_eval import apply_forensic_degradation, compute_cer, compute_wer
 
@@ -30,6 +36,204 @@ GRID_PRESETS = [
 
 PREVIEW_DIR = Path("outputs/roi_preview")
 WEBCAM_DIR = Path("outputs/webcam_test")
+
+
+class ContinuousWebcamRecorder:
+    """Keeps camera open and streams frames into a single MP4 recording until stopped."""
+
+    def __init__(self, camera_index: int = 0, fps: int = 20, model_path: Path = DEFAULT_MODEL_PATH) -> None:
+        self.camera_index = camera_index
+        self.fps = max(5, int(fps))
+        self.model_path = model_path
+        self.cap: Optional[cv2.VideoCapture] = None
+        self.writer: Optional[cv2.VideoWriter] = None
+        self.landmarker = None
+        self.clip_path = WEBCAM_DIR / "live_recording.mp4"
+        self.preview_path = WEBCAM_DIR / "live_frame.png"
+        self.roi_frames: List[np.ndarray] = []
+        self.recorded_bgr_frames: List[np.ndarray] = []
+        self.last_roi: Optional[np.ndarray] = None
+        self.frame_count = 0
+        self.start_ts = time.monotonic()
+
+    def start(self) -> None:
+        WEBCAM_DIR.mkdir(parents=True, exist_ok=True)
+        resolved_model = ensure_landmarker_model(self.model_path)
+        base_options = mp_python.BaseOptions(model_asset_path=str(resolved_model))
+        options = mp_vision.FaceLandmarkerOptions(
+            base_options=base_options,
+            running_mode=mp_vision.RunningMode.IMAGE,
+            num_faces=1,
+        )
+        self.landmarker = mp_vision.FaceLandmarker.create_from_options(options)
+
+        cap = cv2.VideoCapture(self.camera_index, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            cap = cv2.VideoCapture(self.camera_index)
+        if not cap.isOpened():
+            self.stop()
+            raise RuntimeError(f"Could not open webcam at index {self.camera_index}")
+
+        self.cap = cap
+        self.roi_frames = []
+        self.recorded_bgr_frames = []
+        self.last_roi = None
+        self.frame_count = 0
+        self.start_ts = time.monotonic()
+
+    def read_and_record_step(self) -> Dict:
+        if self.cap is None or not self.cap.isOpened():
+            raise RuntimeError("Webcam capture is not active")
+
+        ok, frame_bgr = self.cap.read()
+        if not ok or frame_bgr is None:
+            return {
+                "clip_path": str(self.clip_path.resolve()),
+                "preview_path": str(self.preview_path.resolve()),
+                "roi_frames": self.roi_frames,
+                "recorded_bgr_frames": self.recorded_bgr_frames,
+                "frame_count": self.frame_count,
+                "elapsed_sec": round(time.monotonic() - self.start_ts, 1),
+            }
+
+        if self.writer is None:
+            h, w, _ = frame_bgr.shape
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            self.writer = cv2.VideoWriter(str(self.clip_path), fourcc, float(self.fps), (w, h))
+
+        if self.writer is not None and self.writer.isOpened():
+            self.writer.write(frame_bgr)
+
+        self.recorded_bgr_frames.append(frame_bgr.copy())
+        self.frame_count += 1
+        elapsed = round(time.monotonic() - self.start_ts, 1)
+
+        vis_bgr = frame_bgr.copy()
+        cv2.circle(vis_bgr, (24, 24), 8, (0, 0, 255), -1)
+        cv2.putText(
+            vis_bgr,
+            f"REC {self.frame_count}f ({elapsed:.1f}s)",
+            (40, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
+            (255, 255, 255),
+            2,
+        )
+        rgb_vis = cv2.cvtColor(vis_bgr, cv2.COLOR_BGR2RGB)
+        Image.fromarray(rgb_vis, mode="RGB").resize((400, 225), Image.Resampling.LANCZOS).save(self.preview_path)
+
+        roi: Optional[np.ndarray] = None
+        if self.landmarker is not None:
+            rgb_raw = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_raw)
+            result = self.landmarker.detect(mp_image)
+            if result.face_landmarks:
+                roi = crop_mouth_roi_from_frame(frame_bgr, result.face_landmarks[0])
+                self.last_roi = roi
+
+        if roi is None:
+            if self.last_roi is not None:
+                roi = self.last_roi.copy()
+            else:
+                h, w, _ = frame_bgr.shape
+                gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+                crop = gray[max(0, h // 2 - 25) : min(h, h // 2 + 25), max(0, w // 2 - 50) : min(w, w // 2 + 50)]
+                roi = cv2.resize(crop, (100, 50), interpolation=cv2.INTER_AREA).astype(np.uint8)
+
+        self.roi_frames.append(roi)
+
+        return {
+            "clip_path": str(self.clip_path.resolve()),
+            "preview_path": str(self.preview_path.resolve()),
+            "roi_frames": self.roi_frames,
+            "recorded_bgr_frames": self.recorded_bgr_frames,
+            "frame_count": self.frame_count,
+            "elapsed_sec": elapsed,
+        }
+
+    def stop(self) -> Dict:
+        if self.writer is not None:
+            self.writer.release()
+            self.writer = None
+        if self.cap is not None:
+            self.cap.release()
+            self.cap = None
+        if self.landmarker is not None:
+            try:
+                self.landmarker.close()
+            except Exception:
+                pass
+            self.landmarker = None
+
+        tensor_1tchw = None
+        if self.roi_frames:
+            recent = self.roi_frames[-32:]
+            stacked = np.stack(recent, axis=0).astype(np.float32) / 255.0
+            tensor_1tchw = np.expand_dims(stacked, axis=0)
+
+        sha = (
+            compute_sha256_file(self.clip_path)
+            if self.clip_path.exists() and self.clip_path.stat().st_size > 0
+            else compute_sha256_bytes(b"EMPTY_WEBCAM_RECORDING")
+        )
+
+        return {
+            "clip_path": str(self.clip_path.resolve()) if self.clip_path.exists() else None,
+            "preview_path": str(self.preview_path.resolve()) if self.preview_path.exists() else None,
+            "tensor_1tchw": tensor_1tchw,
+            "roi_frames": self.roi_frames,
+            "recorded_bgr_frames": self.recorded_bgr_frames,
+            "frame_count": self.frame_count,
+            "sha256": sha,
+        }
+
+
+def load_video_playback_frames(
+    video_path: Optional[str],
+    cached_bgr_frames: Optional[List[np.ndarray]] = None,
+    max_frames: int = 80,
+) -> List[np.ndarray]:
+    if cached_bgr_frames:
+        return cached_bgr_frames[-max_frames:]
+
+    if not video_path:
+        return []
+    p = Path(video_path)
+    if not p.exists() or not p.is_file():
+        return []
+
+    cap = cv2.VideoCapture(str(p))
+    if not cap.isOpened():
+        return []
+
+    frames: List[np.ndarray] = []
+    try:
+        while len(frames) < max_frames:
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                break
+            frames.append(bgr)
+    finally:
+        cap.release()
+    return frames
+
+
+def write_playback_frame_preview(frame_bgr: np.ndarray, frame_idx: int, total_frames: int) -> str:
+    WEBCAM_DIR.mkdir(parents=True, exist_ok=True)
+    out_path = WEBCAM_DIR / f"play_{frame_idx % 2}.png"
+    vis = frame_bgr.copy()
+    cv2.putText(
+        vis,
+        f"PLAY {frame_idx + 1}/{max(1, total_frames)}",
+        (18, 28),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.65,
+        (255, 220, 90),
+        2,
+    )
+    rgb = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
+    Image.fromarray(rgb, mode="RGB").resize((400, 225), Image.Resampling.LANCZOS).save(out_path)
+    return str(out_path.resolve())
 
 
 def compute_sha256_bytes(data: bytes) -> str:
@@ -126,42 +330,6 @@ def _articulated_fallback_frames(num_frames: int) -> List[np.ndarray]:
     return frames
 
 
-def capture_live_webcam_session(
-    num_frames: int = 16,
-    camera_index: int = 0,
-) -> Dict:
-    """Captures mouth ROI frames from the live webcam and saves a montage preview PNG."""
-    WEBCAM_DIR.mkdir(parents=True, exist_ok=True)
-    tensor_1tchw, roi_frames = capture_webcam_mouth_tensor(
-        camera_index=camera_index,
-        num_frames=num_frames,
-        save_dir=WEBCAM_DIR,
-    )
-
-    # Build a clean 4-column contact sheet preview for the UI camera monitor
-    cols = 4
-    rows = max(1, (len(roi_frames) + cols - 1) // cols)
-    sheet = Image.new("L", (cols * 100, rows * 50), color=24)
-    for idx, roi in enumerate(roi_frames[: cols * rows]):
-        r = idx // cols
-        c = idx % cols
-        tile = Image.fromarray(cv2.resize(roi, (100, 50), interpolation=cv2.INTER_AREA), mode="L")
-        sheet.paste(tile, (c * 100, r * 50))
-
-    preview_path = WEBCAM_DIR / "cam_preview.png"
-    sheet.save(preview_path)
-
-    raw_bytes = tensor_1tchw.tobytes()
-    sha = compute_sha256_bytes(raw_bytes)
-    return {
-        "tensor_1tchw": tensor_1tchw,
-        "roi_frames": roi_frames,
-        "preview_path": str(preview_path.resolve()),
-        "sha256": sha,
-        "frame_count": len(roi_frames),
-    }
-
-
 def generate_mouth_roi_frames(
     seed_hex: str,
     num_frames: int = 8,
@@ -173,25 +341,25 @@ def generate_mouth_roi_frames(
     webcam_frames: Optional[List[np.ndarray]] = None,
 ) -> List[Dict[str, str]]:
     PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    for old_png in PREVIEW_DIR.glob("*.png"):
+        try:
+            old_png.unlink()
+        except OSError:
+            pass
 
     if webcam_frames:
-        if len(webcam_frames) <= num_frames:
-            raw_frames = [
-                cv2.resize(f, (100, 50), interpolation=cv2.INTER_AREA).astype(np.uint8)
-                for f in webcam_frames
-            ]
-        else:
-            idxs = np.linspace(0, len(webcam_frames) - 1, num_frames, dtype=int)
-            raw_frames = [
-                cv2.resize(webcam_frames[int(i)], (100, 50), interpolation=cv2.INTER_AREA).astype(np.uint8)
-                for i in idxs
-            ]
+        recent = webcam_frames[-num_frames:]
+        raw_frames = [
+            cv2.resize(f, (100, 50), interpolation=cv2.INTER_AREA).astype(np.uint8)
+            for f in recent
+        ]
     else:
         source_path = _find_real_media_source(video_path)
         raw_frames = _extract_raw_100x50_frames(source_path, num_frames=num_frames, fps=fps) if source_path else []
         if not raw_frames:
             raw_frames = _articulated_fallback_frames(num_frames)
 
+    stamp = int(time.monotonic() * 1000) % 100000
     items: List[Dict[str, str]] = []
     for idx, base_roi in enumerate(raw_frames):
         degraded = _apply_degradation_2d(
@@ -201,7 +369,7 @@ def generate_mouth_roi_frames(
             contrast_pct=contrast_pct,
         )
         label = f"F{idx + 1:02d}"
-        out_file = PREVIEW_DIR / f"{label}.png"
+        out_file = PREVIEW_DIR / f"{label}_{stamp}.png"
         Image.fromarray(degraded, mode="L").save(out_file)
         items.append({"index": label, "path": str(out_file.resolve())})
 
@@ -270,31 +438,31 @@ def _try_ctc_inference(
     contrast_pct: int,
     webcam_tensor: Optional[np.ndarray] = None,
 ) -> Optional[Dict]:
-    if webcam_tensor is not None:
+    src = _find_real_media_source(video_path)
+    if src is not None and src.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
+        tensor_1tchw, _ = extract_video_mouth_tensor(src, target_fps=max(1, fps))
         return _run_model_on_tensor(
-            tensor_1tchw=webcam_tensor,
+            tensor_1tchw=tensor_1tchw,
             reference=reference,
-            source_label="Live Webcam",
+            source_label=src.name,
             blur_radius=blur_radius,
             res_width=res_width,
             fps=fps,
             contrast_pct=contrast_pct,
         )
 
-    src = _find_real_media_source(video_path)
-    if src is None or src.suffix.lower() in {".png", ".jpg", ".jpeg"}:
-        return None
+    if webcam_tensor is not None:
+        return _run_model_on_tensor(
+            tensor_1tchw=webcam_tensor,
+            reference=reference,
+            source_label="Recorded Webcam Clip",
+            blur_radius=blur_radius,
+            res_width=res_width,
+            fps=fps,
+            contrast_pct=contrast_pct,
+        )
 
-    tensor_1tchw, _ = extract_video_mouth_tensor(src, target_fps=max(1, fps))
-    return _run_model_on_tensor(
-        tensor_1tchw=tensor_1tchw,
-        reference=reference,
-        source_label=src.name,
-        blur_radius=blur_radius,
-        res_width=res_width,
-        fps=fps,
-        contrast_pct=contrast_pct,
-    )
+    return None
 
 
 def run_vsr_analysis(
@@ -341,7 +509,7 @@ def run_vsr_analysis(
     wer = round(min(83.3, 7.5 + sev * 58.0), 1)
     confidence = round(max(18.5, 96.2 - sev * 62.0), 1)
 
-    prefix = "Live Webcam · " if webcam_tensor is not None else ""
+    prefix = "Recorded Webcam · " if webcam_tensor is not None else ""
     return {
         "transcript": transcript,
         "reference": reference,

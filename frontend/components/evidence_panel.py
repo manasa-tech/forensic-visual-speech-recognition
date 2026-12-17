@@ -21,9 +21,13 @@ def build_evidence_panel(
     on_fps_change: Callable,
     on_contrast_change: Callable,
     on_toggle_webcam: Optional[Callable] = None,
-    webcam_preview: Optional[ft.Control] = None,
+    on_toggle_playback: Optional[Callable] = None,
+    monitor_preview: Optional[ft.Control] = None,
 ) -> ft.Container:
     webcam_active = bool(state.get("webcam_enabled", False))
+    playing_active = bool(state.get("playing_video", False))
+    has_video = bool(state.get("video_path") or state.get("recorded_bgr_frames"))
+
     webcam_btn = ft.OutlinedButton(
         "Stop Webcam" if webcam_active else "Live Webcam",
         on_click=on_toggle_webcam,
@@ -33,9 +37,16 @@ def build_evidence_panel(
         ),
     )
 
+    play_btn = ft.OutlinedButton(
+        "Stop Video" if playing_active else "Play Video",
+        on_click=on_toggle_playback if has_video else None,
+        disabled=not has_video and not playing_active,
+    )
+
     action_row = [
         ft.OutlinedButton("Upload Video Clip", on_click=on_pick_video),
         webcam_btn,
+        play_btn,
         ft.FilledButton(
             "Run VSR Inference",
             on_click=on_run_inference,
@@ -60,11 +71,11 @@ def build_evidence_panel(
             color=palette.ink,
         ),
         file_path_text,
-        ft.Row(action_row, spacing=10, wrap=True),
+        ft.Row(action_row, spacing=8, wrap=True),
     ]
 
-    if webcam_preview is not None:
-        body_controls.append(webcam_preview)
+    if monitor_preview is not None:
+        body_controls.append(monitor_preview)
 
     body_controls.extend(
         [
