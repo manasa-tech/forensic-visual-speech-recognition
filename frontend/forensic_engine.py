@@ -35,12 +35,113 @@ GRID_PRESETS = [
     "SET WHITE BY G SEVEN AGAIN",
 ]
 
-PREVIEW_DIR = Path("outputs/roi_preview")
-WEBCAM_DIR = Path("outputs/webcam_test")
+# All paths are anchored to the project folder, so it does not matter where you launch from.
+_ROOT_PATH = Path(_ROOT)
+OUTPUTS_DIR = _ROOT_PATH / "outputs"
+PREVIEW_DIR = OUTPUTS_DIR / "roi_preview"
+WEBCAM_DIR = OUTPUTS_DIR / "webcam_test"
+CKPT_PATH = OUTPUTS_DIR / "forensic_vsr_ctc.pt"
+
+# MediaPipe face-mesh lip landmark indices
+LIP_OUTER = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291,
+             409, 270, 269, 267, 0, 37, 39, 40, 185]
+LIP_INNER = [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308,
+             415, 310, 311, 312, 13, 82, 81, 80, 191]
+LIP_GREEN = (160, 230, 120)   # BGR outer contour
+LIP_YELLOW = (60, 200, 245)   # BGR inner contour
+
+
+def _lip_polys(shape, landmarks):
+    h, w = shape[:2]
+    outer = np.array([[landmarks[i].x * w, landmarks[i].y * h] for i in LIP_OUTER], np.int32)
+    inner = np.array([[landmarks[i].x * w, landmarks[i].y * h] for i in LIP_INNER], np.int32)
+    return outer, inner
+
+
+def draw_lip_overlay(img_bgr: np.ndarray, polys) -> None:
+    if polys is None:
+        return
+    outer, inner = polys
+    cv2.polylines(img_bgr, [outer], True, LIP_GREEN, 2, cv2.LINE_AA)
+    cv2.polylines(img_bgr, [inner], True, LIP_YELLOW, 2, cv2.LINE_AA)
+    for p in outer:
+        cv2.circle(img_bgr, (int(p[0]), int(p[1])), 2, LIP_GREEN, -1, cv2.LINE_AA)
+    for p in inner:
+        cv2.circle(img_bgr, (int(p[0]), int(p[1])), 2, LIP_YELLOW, -1, cv2.LINE_AA)
+
+
+def _reencode_with_fps(path: Path, fps: float) -> None:
+    """Rewrite a clip so its fps matches the real capture rate (video length == real time)."""
+    tmp = path.with_name(path.stem + "_fix.mp4")
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        return
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    wr = cv2.VideoWriter(str(tmp), cv2.VideoWriter_fourcc(*"mp4v"), float(fps), (w, h))
+    try:
+        while True:
+            ok, f = cap.read()
+            if not ok:
+                break
+            wr.write(f)
+    finally:
+        cap.release()
+        wr.release()
+    if tmp.exists() and tmp.stat().st_size > 0:
+        tmp.replace(path)
+
+
+def render_lip_tracked_video(clip_path: str | Path, model_path: Path = DEFAULT_MODEL_PATH) -> Optional[str]:
+    """Second pass over the saved recording: lip contour drawn on EVERY frame -> *_tracked.mp4"""
+    clip_path = Path(clip_path)
+    out_path = clip_path.with_name(clip_path.stem + "_tracked.mp4")
+    cap = cv2.VideoCapture(str(clip_path))
+    if not cap.isOpened():
+        return None
+    writer = None
+    landmarker = None
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), float(fps), (w, h))
+        resolved = ensure_landmarker_model(model_path)
+        options = mp_vision.FaceLandmarkerOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=str(resolved)),
+            running_mode=mp_vision.RunningMode.IMAGE,
+            num_faces=1,
+        )
+        landmarker = mp_vision.FaceLandmarker.create_from_options(options)
+        last = None
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            res = landmarker.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
+            if res.face_landmarks:
+                last = _lip_polys(frame.shape, res.face_landmarks[0])
+            vis = frame.copy()
+            draw_lip_overlay(vis, last)
+            writer.write(vis)
+        return str(out_path.resolve())
+    except Exception:
+        return None
+    finally:
+        cap.release()
+        if writer is not None:
+            writer.release()
+        if landmarker is not None:
+            try:
+                landmarker.close()
+            except Exception:
+                pass
 
 
 class ContinuousWebcamRecorder:
-    """Runs a dedicated camera capture thread that records MP4 video continuously and tracks lips."""
+    """Records the webcam to MP4 at full speed. Heavy work (previews, tracking) is throttled
+    so it never slows the recording. On stop(), the WHOLE saved video is analysed."""
 
     def __init__(self, camera_index: int = 0, fps: int = 25, model_path: Path = DEFAULT_MODEL_PATH) -> None:
         self.camera_index = camera_index
@@ -62,9 +163,12 @@ class ContinuousWebcamRecorder:
         self.recorded_bgr_frames: List[np.ndarray] = []
         self.last_roi: Optional[np.ndarray] = None
         self.last_box: Optional[tuple[int, int, int, int]] = None
+        self.last_polys = None
         self.lip_motion_score: float = 0.0
         self.frame_count = 0
         self.start_ts = time.monotonic()
+        self._t_first: Optional[float] = None
+        self._t_last: Optional[float] = None
         self.current_preview_path: Optional[str] = None
         self.last_error: Optional[str] = None
 
@@ -110,13 +214,19 @@ class ContinuousWebcamRecorder:
         landmarker = mp_vision.FaceLandmarker.create_from_options(options)
         self.landmarker = landmarker
         writer: Optional[cv2.VideoWriter] = None
+        last_preview_write = 0.0
 
         try:
             while not self._stop_event.is_set():
                 ok, frame_bgr = cap.read()
                 if not ok or frame_bgr is None:
-                    time.sleep(0.01)
+                    time.sleep(0.005)
                     continue
+
+                now_t = time.monotonic()
+                if self._t_first is None:
+                    self._t_first = now_t
+                self._t_last = now_t
 
                 if writer is None:
                     h, w, _ = frame_bgr.shape
@@ -124,6 +234,7 @@ class ContinuousWebcamRecorder:
                     writer = cv2.VideoWriter(str(self.clip_path), fourcc, float(self.fps), (w, h))
                     self.writer = writer
 
+                # RAW frame goes straight to the file first - nothing below can drop frames
                 if writer is not None and writer.isOpened():
                     writer.write(frame_bgr)
 
@@ -132,16 +243,19 @@ class ContinuousWebcamRecorder:
                     idx_now = self.frame_count
                     elapsed = round(time.monotonic() - self.start_ts, 1)
 
-                # Run MediaPipe mouth ROI extraction every 2nd frame for higher video FPS
+                # Lip tracking only on every 3rd frame (live preview only; the full
+                # analysis is done on the saved video after you press stop)
                 roi: Optional[np.ndarray] = None
                 box = self.last_box
-                if idx_now % 2 == 1:
+                polys = self.last_polys
+                if idx_now % 3 == 1:
                     rgb_raw = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
                     mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_raw)
                     result = landmarker.detect(mp_image)
                     if result.face_landmarks:
                         lms = result.face_landmarks[0]
                         box = self._compute_mouth_box(frame_bgr, lms)
+                        polys = _lip_polys(frame_bgr.shape, lms)
                         roi = crop_mouth_roi_from_frame(frame_bgr, lms)
 
                 if roi is None:
@@ -153,26 +267,31 @@ class ContinuousWebcamRecorder:
                         crop = gray[max(0, h // 2 - 25) : min(h, h // 2 + 25), max(0, w // 2 - 50) : min(w, w // 2 + 50)]
                         roi = cv2.resize(crop, (100, 50), interpolation=cv2.INTER_AREA).astype(np.uint8)
 
-                # Alternate two preview PNG paths so Flet always swaps to a newly written file
-                out_file = self.preview_b if self._toggle_flip else self.preview_a
-                self._toggle_flip = not self._toggle_flip
+                # Preview PNG written ~10x per second (not every frame)
+                if now_t - last_preview_write >= 0.1:
+                    last_preview_write = now_t
+                    out_file = self.preview_b if self._toggle_flip else self.preview_a
+                    self._toggle_flip = not self._toggle_flip
 
-                vis_bgr = frame_bgr.copy()
-                if box is not None:
-                    bx1, by1, bx2, by2 = box
-                    cv2.rectangle(vis_bgr, (bx1, by1), (bx2, by2), (0, 215, 255), 2)
-                cv2.circle(vis_bgr, (22, 22), 7, (0, 0, 255), -1)
-                cv2.putText(
-                    vis_bgr,
-                    f"REC VIDEO · {idx_now}f ({elapsed:.1f}s)",
-                    (36, 27),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.58,
-                    (255, 255, 255),
-                    2,
-                )
-                rgb_vis = cv2.cvtColor(vis_bgr, cv2.COLOR_BGR2RGB)
-                Image.fromarray(rgb_vis, mode="RGB").resize((480, 270), Image.Resampling.BILINEAR).save(out_file)
+                    vis_bgr = frame_bgr.copy()
+                    draw_lip_overlay(vis_bgr, polys)
+                    if box is not None:
+                        bx1, by1, bx2, by2 = box
+                        cv2.rectangle(vis_bgr, (bx1, by1), (bx2, by2), (0, 215, 255), 2)
+                    cv2.circle(vis_bgr, (22, 22), 7, (0, 0, 255), -1)
+                    cv2.putText(
+                        vis_bgr,
+                        f"REC VIDEO - {idx_now}f ({elapsed:.1f}s)",
+                        (36, 27),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.58,
+                        (255, 255, 255),
+                        2,
+                    )
+                    rgb_vis = cv2.cvtColor(vis_bgr, cv2.COLOR_BGR2RGB)
+                    Image.fromarray(rgb_vis, mode="RGB").resize((480, 270), Image.Resampling.BILINEAR).save(out_file)
+                    with self._lock:
+                        self.current_preview_path = str(out_file.resolve())
 
                 with self._lock:
                     if self.roi_frames:
@@ -181,10 +300,10 @@ class ContinuousWebcamRecorder:
                         self.lip_motion_score = round(0.75 * self.lip_motion_score + 0.25 * diff, 2)
                     self.last_roi = roi
                     self.last_box = box
+                    self.last_polys = polys
                     self.roi_frames.append(roi)
                     if len(self.recorded_bgr_frames) < 180:
                         self.recorded_bgr_frames.append(frame_bgr.copy())
-                    self.current_preview_path = str(out_file.resolve())
         finally:
             if writer is not None:
                 try:
@@ -205,7 +324,8 @@ class ContinuousWebcamRecorder:
 
     def start(self) -> None:
         WEBCAM_DIR.mkdir(parents=True, exist_ok=True)
-        for old_p in (self.preview_a, self.preview_b, self.clip_path):
+        tracked = self.clip_path.with_name(self.clip_path.stem + "_tracked.mp4")
+        for old_p in (self.preview_a, self.preview_b, self.clip_path, tracked):
             if old_p.exists():
                 try:
                     old_p.unlink()
@@ -217,9 +337,12 @@ class ContinuousWebcamRecorder:
             self.recorded_bgr_frames = []
             self.last_roi = None
             self.last_box = None
+            self.last_polys = None
             self.lip_motion_score = 0.0
             self.frame_count = 0
             self.start_ts = time.monotonic()
+            self._t_first = None
+            self._t_last = None
             self.current_preview_path = None
             self.last_error = None
 
@@ -241,10 +364,16 @@ class ContinuousWebcamRecorder:
                 "error": self.last_error,
             }
 
+    def _measured_fps(self) -> float:
+        if self._t_first is None or self._t_last is None or self.frame_count < 2:
+            return float(self.fps)
+        span = self._t_last - self._t_first
+        return float(self.frame_count - 1) / span if span > 0 else float(self.fps)
+
     def stop(self) -> Dict:
         self._stop_event.set()
         if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=3.0)
+            self._thread.join(timeout=5.0)
         self._thread = None
 
         with self._lock:
@@ -254,13 +383,33 @@ class ContinuousWebcamRecorder:
             motion = self.lip_motion_score
             preview = self.current_preview_path
 
+        clip_exists = self.clip_path.exists() and self.clip_path.stat().st_size > 0
+
+        # 1) make the file's fps match the real capture rate, so video length == real time
+        real_fps = self._measured_fps()
+        if clip_exists and abs(real_fps - self.fps) > 1.0:
+            try:
+                _reencode_with_fps(self.clip_path, real_fps)
+            except Exception:
+                pass
+
+        # 2) analyse the WHOLE saved video (not just the last 32 frames)
         tensor_1tchw = None
-        if rois:
-            recent = rois[-32:]
-            stacked = np.stack(recent, axis=0).astype(np.float32) / 255.0
+        tracked_path = None
+        if clip_exists:
+            try:
+                tensor_1tchw, _ = extract_video_mouth_tensor(self.clip_path, target_fps=25)
+            except Exception as exc:
+                self.last_error = f"ROI extraction failed: {exc}"
+                tensor_1tchw = None
+            if tensor_1tchw is not None and getattr(tensor_1tchw, "size", 1) == 0:
+                tensor_1tchw = None
+            tracked_path = render_lip_tracked_video(self.clip_path, self.model_path)
+
+        if tensor_1tchw is None and rois:     # fallback: every frame captured live
+            stacked = np.stack(rois, axis=0).astype(np.float32) / 255.0
             tensor_1tchw = np.expand_dims(stacked, axis=0)
 
-        clip_exists = self.clip_path.exists() and self.clip_path.stat().st_size > 0
         sha = (
             compute_sha256_file(self.clip_path)
             if clip_exists
@@ -269,11 +418,13 @@ class ContinuousWebcamRecorder:
 
         return {
             "clip_path": str(self.clip_path.resolve()) if clip_exists else None,
+            "tracked_path": tracked_path,
             "preview_path": preview,
             "tensor_1tchw": tensor_1tchw,
             "roi_frames": rois,
             "recorded_bgr_frames": bgrs,
             "frame_count": count,
+            "measured_fps": round(real_fps, 1),
             "lip_motion_score": motion,
             "sha256": sha,
         }
@@ -282,31 +433,32 @@ class ContinuousWebcamRecorder:
 def load_video_playback_frames(
     video_path: Optional[str],
     cached_bgr_frames: Optional[List[np.ndarray]] = None,
-    max_frames: int = 120,
+    max_frames: int = 600,
 ) -> List[np.ndarray]:
+    """Playback of the FULL video. If a lip-tracked version exists it is played instead."""
+    if video_path:
+        p = Path(video_path)
+        tracked = p.with_name(p.stem + "_tracked.mp4")
+        for candidate in (tracked, p):
+            if candidate.exists() and candidate.is_file():
+                cap = cv2.VideoCapture(str(candidate))
+                if not cap.isOpened():
+                    continue
+                frames: List[np.ndarray] = []
+                try:
+                    while len(frames) < max_frames:
+                        ok, bgr = cap.read()
+                        if not ok or bgr is None:
+                            break
+                        frames.append(bgr)
+                finally:
+                    cap.release()
+                if frames:
+                    return frames
+
     if cached_bgr_frames:
         return cached_bgr_frames[-max_frames:]
-
-    if not video_path:
-        return []
-    p = Path(video_path)
-    if not p.exists() or not p.is_file():
-        return []
-
-    cap = cv2.VideoCapture(str(p))
-    if not cap.isOpened():
-        return []
-
-    frames: List[np.ndarray] = []
-    try:
-        while len(frames) < max_frames:
-            ok, bgr = cap.read()
-            if not ok or bgr is None:
-                break
-            frames.append(bgr)
-    finally:
-        cap.release()
-    return frames
+    return []
 
 
 def write_playback_frame_preview(frame_bgr: np.ndarray, frame_idx: int, total_frames: int) -> str:
@@ -372,12 +524,14 @@ def _find_real_media_source(video_path: Optional[str]) -> Optional[Path]:
         if p.exists() and p.is_file():
             return p
 
-    for folder in (Path("outputs"), Path("data/grid"), Path("assets")):
+    for folder in (OUTPUTS_DIR, _ROOT_PATH / "data" / "grid", _ROOT_PATH / "assets"):
         if not folder.exists():
             continue
         for ext in ("*.mp4", "*.mpg", "*.avi", "*.mov", "*.png", "*.jpg", "*.jpeg"):
             for match in sorted(folder.rglob(ext)):
                 if "roi_preview" in match.parts or "webcam_test" in match.parts:
+                    continue
+                if "tracked" in match.stem:
                     continue
                 return match
     return None
@@ -439,7 +593,12 @@ def generate_mouth_roi_frames(
             pass
 
     if webcam_frames:
-        recent = webcam_frames[-num_frames:]
+        # evenly spaced across the WHOLE recording (not just the last few frames)
+        if len(webcam_frames) > num_frames:
+            idxs = np.linspace(0, len(webcam_frames) - 1, num_frames, dtype=int)
+            recent = [webcam_frames[int(i)] for i in idxs]
+        else:
+            recent = list(webcam_frames)
         raw_frames = [
             cv2.resize(f, (100, 50), interpolation=cv2.INTER_AREA).astype(np.uint8)
             for f in recent
@@ -518,10 +677,16 @@ def _run_model_on_tensor(
     )
 
     model = ForensicVSRModel()
-    ckpt_path = Path("outputs/forensic_vsr_ctc.pt")
-    if ckpt_path.exists():
-        state_dict = torch.load(ckpt_path, map_location="cpu")
-        model.load_state_dict(state_dict, strict=False)
+    ckpt_note = ""
+    if CKPT_PATH.exists():
+        state_dict = torch.load(CKPT_PATH, map_location="cpu")
+        load_res = model.load_state_dict(state_dict, strict=False)
+        n_missing = len(getattr(load_res, "missing_keys", []) or [])
+        n_unexp = len(getattr(load_res, "unexpected_keys", []) or [])
+        if n_missing or n_unexp:
+            ckpt_note = f" | WARNING checkpoint mismatch ({n_missing} missing, {n_unexp} unexpected keys)"
+    else:
+        ckpt_note = f" | WARNING no checkpoint at {CKPT_PATH.name} (untrained weights)"
     model.eval()
 
     with torch.no_grad():
@@ -540,7 +705,8 @@ def _run_model_on_tensor(
         "cer": cer,
         "wer": wer,
         "confidence": conf,
-        "source_mode": f"3D CNN + 2x BiLSTM CTC ({source_label})",
+        "frames_analysed": int(tensor_1tchw.shape[1]) if tensor_1tchw.ndim >= 2 else None,
+        "source_mode": f"3D CNN + 2x BiLSTM CTC ({source_label}){ckpt_note}",
     }
 
 
@@ -553,24 +719,40 @@ def _try_ctc_inference(
     contrast_pct: int,
     webcam_tensor: Optional[np.ndarray] = None,
 ) -> Optional[Dict]:
-    src = _find_real_media_source(video_path)
-    if src is not None and src.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
-        tensor_1tchw, _ = extract_video_mouth_tensor(src, target_fps=max(1, fps))
+    # 1) a video the user explicitly chose
+    explicit = Path(video_path) if video_path else None
+    if explicit is not None and explicit.is_file() and explicit.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
+        tensor_1tchw, _ = extract_video_mouth_tensor(explicit, target_fps=max(1, fps))
         return _run_model_on_tensor(
             tensor_1tchw=tensor_1tchw,
             reference=reference,
-            source_label=src.name,
+            source_label=explicit.name,
             blur_radius=blur_radius,
             res_width=res_width,
             fps=fps,
             contrast_pct=contrast_pct,
         )
 
+    # 2) the webcam recording (analysed in full)
     if webcam_tensor is not None:
         return _run_model_on_tensor(
             tensor_1tchw=webcam_tensor,
             reference=reference,
             source_label="Recorded Webcam Clip",
+            blur_radius=blur_radius,
+            res_width=res_width,
+            fps=fps,
+            contrast_pct=contrast_pct,
+        )
+
+    # 3) otherwise fall back to any sample clip found in the project
+    src = _find_real_media_source(None)
+    if src is not None and src.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
+        tensor_1tchw, _ = extract_video_mouth_tensor(src, target_fps=max(1, fps))
+        return _run_model_on_tensor(
+            tensor_1tchw=tensor_1tchw,
+            reference=reference,
+            source_label=src.name,
             blur_radius=blur_radius,
             res_width=res_width,
             fps=fps,
@@ -590,9 +772,13 @@ def run_vsr_analysis(
     contrast_pct: int = 100,
     video_path: Optional[str] = None,
     webcam_tensor: Optional[np.ndarray] = None,
+    reference: Optional[str] = None,
 ) -> Dict:
+    """reference = the sentence that was actually spoken (for real CER/WER).
+    If omitted, a preset chosen from the file hash is used (demo only)."""
     seed_int = int(sha256_hash[:8], 16) if sha256_hash else 0
-    reference = GRID_PRESETS[seed_int % len(GRID_PRESETS)]
+    reference_is_preset = not (reference and reference.strip())
+    reference = GRID_PRESETS[seed_int % len(GRID_PRESETS)] if reference_is_preset else reference.strip().upper()
 
     ctc_res = _try_ctc_inference(
         video_path=video_path,
@@ -604,6 +790,7 @@ def run_vsr_analysis(
         webcam_tensor=webcam_tensor,
     )
     if ctc_res is not None:
+        ctc_res["reference_is_preset"] = reference_is_preset
         ctc_res["forensic_note"] = (
             "Corroborative lead only; verify bilabial (/p/, /b/, /m/) and velar visemes."
         )
@@ -628,11 +815,12 @@ def run_vsr_analysis(
     return {
         "transcript": transcript,
         "reference": reference,
+        "reference_is_preset": reference_is_preset,
         "cer": cer,
         "wer": wer,
         "confidence": confidence,
         "forensic_note": (
             "Corroborative lead only; verify bilabial (/p/, /b/, /m/) and velar visemes."
         ),
-        "source_mode": f"{prefix}Simulation ({mode} · Severity {sev:.2f})",
+        "source_mode": f"{prefix}Simulation ({mode} · Severity {sev:.2f}) - NOT a real model result",
     }
