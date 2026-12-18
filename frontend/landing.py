@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+﻿ from __future__ import annotations
 
 import flet as ft
 from main import main as workbench_main
