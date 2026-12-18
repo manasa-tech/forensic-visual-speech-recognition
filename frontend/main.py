@@ -1,5 +1,4 @@
-﻿from __future__ import annotations
-
+from lip_overlay import build_speculative_lip_readout, draw_lip_contour_overlay, save_motion_waveform_png, save_numbered_roi_contact_sheet
 import asyncio
 import flet as ft
 
@@ -35,6 +34,7 @@ def _make_roi_image(item: dict) -> ft.Image:
 def main(page: ft.Page):
     page.title = "Forensic VSR — Archival Visual Speech Workbench"
     page.padding = 20
+    page.scroll = getattr(page, 'scroll', None) or 'auto'
     page.scroll = ft.ScrollMode.AUTO
 
     state = {
@@ -699,3 +699,119 @@ def main(page: ft.Page):
 
 if __name__ == "__main__":
     ft.run(main)
+from lip_overlay import (
+    build_speculative_lip_readout,
+    draw_lip_contour_overlay,
+    save_motion_waveform_png,
+    save_numbered_roi_contact_sheet,
+)
+from lip_overlay import (
+    build_speculative_lip_readout,
+    draw_lip_contour_overlay,
+    save_motion_waveform_png,
+    save_numbered_roi_contact_sheet,
+)
+
+def _wire_lip_overlay_hooks(
+    frame_bgr,
+    landmarks,
+    motion_history,
+    recorded_bgr_frames,
+    recorded_landmarks,
+    transcript_text,
+    forensic_note_text,
+):
+    vis_frame = draw_lip_contour_overlay(frame_bgr, landmarks)
+    waveform_path = save_motion_waveform_png(motion_history)
+    contact_sheet_path = save_numbered_roi_contact_sheet(
+        bgr_frames=recorded_bgr_frames,
+        landmarks_per_frame=recorded_landmarks,
+    )
+    readout = build_speculative_lip_readout(transcript_text.value, has_ground_truth=False)
+    forensic_note_text.value = readout["forensic_note"]
+    return vis_frame, waveform_path, contact_sheet_path, readout
+
+
+# === WORKBENCH_UI_POLISH_V1 ===
+def clamp_mouth_roi_box(x1: int, y1: int, x2: int, y2: int, width: int, height: int):
+    """Keeps the mouth ROI box inside frame bounds so edge crops never clip."""
+    box_w = max(40, min(width, x2 - x1))
+    box_h = max(24, min(height, y2 - y1))
+    nx1 = max(0, min(x1, width - box_w))
+    ny1 = max(0, min(y1, height - box_h))
+    return nx1, ny1, nx1 + box_w, ny1 + box_h
+
+
+def build_roi_preview_strip(tile_paths, waveform_path=None):
+    """Builds a non-clipped ROI strip + optional waveform row for Flet."""
+    import flet as ft
+
+    tiles = []
+    for idx, p in enumerate((tile_paths or [])[:8], start=1):
+        p_str = str(p)
+        tiles.append(
+            ft.Container(
+                width=74,
+                height=52,
+                border=ft.border.all(1, "#2E3440"),
+                border_radius=6,
+                bgcolor="#11141A",
+                clip_behavior=ft.ClipBehavior.HARD_EDGE,
+                content=ft.Stack(
+                    [
+                        ft.Image(src=p_str, fit=ft.ImageFit.COVER, width=74, height=52),
+                        ft.Container(
+                            left=4,
+                            top=2,
+                            padding=ft.padding.symmetric(horizontal=4, vertical=1),
+                            bgcolor="#CC0B0E14",
+                            border_radius=3,
+                            content=ft.Text(f"F{idx:02d}", size=9, color="#FDE68A"),
+                        ),
+                    ]
+                ),
+            )
+        )
+
+    children = [ft.Row(controls=tiles, wrap=True, spacing=6, run_spacing=6)]
+    if waveform_path and Path(waveform_path).exists():
+        children.append(
+            ft.Container(
+                height=58,
+                border=ft.border.all(1, "#262C36"),
+                border_radius=6,
+                bgcolor="#0E1117",
+                clip_behavior=ft.ClipBehavior.HARD_EDGE,
+                content=ft.Image(
+                    src=str(waveform_path),
+                    fit=ft.ImageFit.FILL,
+                    expand=True,
+                ),
+            )
+        )
+    return ft.Column(controls=children, spacing=6)
+
+
+def sync_workbench_overlay_state(
+    frame_bgr,
+    landmarks,
+    motion_history,
+    recorded_bgr_frames,
+    recorded_landmarks,
+    transcript_value: str,
+    has_ground_truth: bool = False,
+):
+    """Applies contour overlay, updates waveform & contact sheet, and returns honest readout."""
+    overlaid = draw_lip_contour_overlay(frame_bgr, landmarks)
+    waveform_file = save_motion_waveform_png(motion_history)
+    contact_sheet_file = None
+    if recorded_bgr_frames:
+        contact_sheet_file = save_numbered_roi_contact_sheet(
+            bgr_frames=recorded_bgr_frames,
+            landmarks_per_frame=recorded_landmarks,
+        )
+    readout = build_speculative_lip_readout(
+        transcript_value,
+        has_ground_truth=has_ground_truth,
+    )
+    return overlaid, waveform_file, contact_sheet_file, readout
