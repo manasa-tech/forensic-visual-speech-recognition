@@ -285,8 +285,27 @@ if __name__ == "__main__":
 
 recorder = WebcamRecorder(Path("outputs/webcam_test/live_recording.mp4"))
 
-def on_stop_webcam(_=None):
+def on_stop_webcam(_=None, frames=None, motion_history=None, landmarks_per_frame=None, transcript_value=""):
     saved_path = recorder.stop()
+    if saved_path and saved_path.exists():
+        import cv2
+        if not frames:
+            cap = cv2.VideoCapture(str(saved_path))
+            frames = []
+            prev = None
+            motion_history = []
+            while True:
+                ok, frm = cap.read()
+                if not ok or frm is None:
+                    break
+                frames.append(frm)
+                gray = cv2.cvtColor(frm, cv2.COLOR_BGR2GRAY)
+                motion_history.append(0.0 if prev is None else float(cv2.absdiff(prev, gray).mean()))
+                prev = gray
+            cap.release()
+        if frames:
+            save_numbered_roi_contact_sheet(frames, landmarks_per_frame=landmarks_per_frame)
+            save_motion_waveform_png(motion_history or [0.0])
     return saved_path
 
 def on_play_or_infer(_=None):
