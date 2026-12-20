@@ -1,3 +1,4 @@
+from recorder import WebcamRecorder
 """
 patch_main.py - applies the fixes to frontend/main.py (all-or-nothing, with backup).
 Run from the project folder:   python patch_main.py
@@ -280,3 +281,19 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+recorder = WebcamRecorder(Path("outputs/webcam_test/live_recording.mp4"))
+
+def on_stop_webcam(_=None):
+    saved_path = recorder.stop()
+    return saved_path
+
+def on_play_or_infer(_=None):
+    saved_path = recorder.stop()
+    if saved_path and saved_path.exists():
+        return saved_path
+    return None
+
+def on_disconnect(_=None):
+    recorder.stop()
