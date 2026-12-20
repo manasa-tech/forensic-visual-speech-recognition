@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import threading
 import time
@@ -64,10 +64,9 @@ class WebcamRecorder:
     def _open_writer(self, path: Path, width: int, height: int) -> Tuple[Optional[cv2.VideoWriter], Path]:
         path.parent.mkdir(parents=True, exist_ok=True)
         candidates = [
-            ("avc1", path),
-            ("H264", path),
             ("mp4v", path),
             ("XVID", path.with_suffix(".avi")),
+            ("MJPG", path.with_suffix(".avi")),
         ]
         for fourcc_str, out_file in candidates:
             fourcc = cv2.VideoWriter_fourcc(*fourcc_str)
