@@ -1,4 +1,22 @@
-from recorder import WebcamRecorder
+try:
+    from frontend.lip_overlay import (
+        build_speculative_lip_readout,
+        draw_lip_contour_overlay,
+        save_motion_waveform_png,
+        save_numbered_roi_contact_sheet,
+    )
+except ImportError:
+    from lip_overlay import (
+        build_speculative_lip_readout,
+        draw_lip_contour_overlay,
+        save_motion_waveform_png,
+        save_numbered_roi_contact_sheet,
+    )
+
+try:
+    from frontend.recorder import WebcamRecorder
+except ImportError:
+    from recorder import WebcamRecorder
 """
 patch_main.py - applies the fixes to frontend/main.py (all-or-nothing, with backup).
 Run from the project folder:   python patch_main.py
